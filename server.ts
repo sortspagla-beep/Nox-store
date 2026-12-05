@@ -550,76 +550,390 @@ function normalizeKnownDownloadUrl(rawUrl: string): string {
   }
 }
 
+const PREFERRED_DOWNLOAD_EXTENSIONS = [
+  '.apk',
+  '.aab',
+  '.xapk',
+  '.ipa',
+  '.zip',
+  '.exe',
+  '.msi',
+  '.dmg',
+  '.pkg',
+  '.deb',
+  '.rpm',
+  '.appimage',
+  '.tar.gz',
+  '.7z',
+];
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#x2F;/gi, '/');
+}
+
+function getPreferredExtensionRank(candidateUrl: string): number {
+  try {
+    const pathname = new URL(candidateUrl).pathname.toLowerCase();
+    for (let i = 0; i < PREFERRED_DOWNLOAD_EXTENSIONS.length; i += 1) {
+      if (pathname.endsWith(PREFERRED_DOWNLOAD_EXTENSIONS[i])) {
+        return i;
+      }
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return -1;
+}
+
+function pickBestDownloadCandidate(urls: string[]): string | null {
+  let bestUrl: string | null = null;
+  let bestRank = Number.MAX_SAFE_INTEGER;
+  for (const raw of urls) {
+    const rank = getPreferredExtensionRank(raw);
+    if (rank !== -1 && rank < bestRank) {
+      bestRank = rank;
+      bestUrl = raw;
+    }
+  }
+  return bestUrl || urls[0] || null;
+}
+
+const BROWSER_DOWNLOAD_HEADERS: Record<string, string> = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept:
+    'text/html,application/xhtml+xml,application/xml;q=0.9,application/octet-stream,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Accept-Encoding': 'identity',
+};
+
+async function readLimitedTextBody(response: globalThis.Response, maxBytes = 512 * 1024): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const remaining = maxBytes - total;
+      if (remaining <= 0) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } catch {
+    // ignore stream cancellation errors
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function extractHtmlAttribute(tagHtml: string, attrName: string): string | null {
+  const regex = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const match = tagHtml.match(regex);
+  if (!match) return null;
+  const raw = match[1] ?? match[2] ?? match[3] ?? '';
+  return decodeHtmlEntities(raw).trim();
+}
+
+function extractDownloadCandidateFromHtml(html: string, pageUrl: string): string | null {
+  const resolveRelative = (raw: string | null | undefined): string | null => {
+    if (!raw) return null;
+    const trimmed = decodeHtmlEntities(raw).trim();
+    if (!trimmed || trimmed.startsWith('#') || /^(?:javascript|mailto|data):/i.test(trimmed)) {
+      return null;
+    }
+    try {
+      const resolved = new URL(trimmed, pageUrl);
+      if (resolved.protocol !== 'https:' && resolved.protocol !== 'http:') return null;
+      if (resolved.toString() === pageUrl) return null;
+      return resolved.toString();
+    } catch {
+      return null;
+    }
+  };
+
+  // 1. Google Drive virus-scan confirmation form (<form id="download-form" ...>)
+  const formMatches = html.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi);
+  for (const match of formMatches) {
+    const attrs = match[1] || '';
+    const inner = match[2] || '';
+    const formId = extractHtmlAttribute(`<form ${attrs}>`, 'id');
+    const actionAttr = extractHtmlAttribute(`<form ${attrs}>`, 'action');
+    const isDriveForm =
+      formId === 'download-form' ||
+      (actionAttr && /(?:drive\.usercontent\.google\.com\/download|drive\.google\.com\/uc)/i.test(actionAttr));
+    if (isDriveForm && actionAttr) {
+      const resolvedAction = resolveRelative(actionAttr);
+      if (resolvedAction) {
+        const target = new URL(resolvedAction);
+        const inputMatches = inner.matchAll(/<input\b[^>]*>/gi);
+        for (const inputMatch of inputMatches) {
+          const name = extractHtmlAttribute(inputMatch[0], 'name');
+          const value = extractHtmlAttribute(inputMatch[0], 'value') ?? '';
+          if (name) {
+            target.searchParams.set(name, value);
+          }
+        }
+        if (!target.searchParams.has('confirm')) {
+          target.searchParams.set('confirm', 't');
+        }
+        return target.toString();
+      }
+    }
+  }
+
+  // 2. MediaFire direct download button (supports plain href and data-scrambled-url)
+  const anchorMatches = Array.from(html.matchAll(/<a\b[^>]*>/gi));
+  for (const match of anchorMatches) {
+    const tag = match[0];
+    const id = extractHtmlAttribute(tag, 'id');
+    const ariaLabel = extractHtmlAttribute(tag, 'aria-label');
+    if (id === 'downloadButton' || ariaLabel?.toLowerCase() === 'download file') {
+      const scrambled = extractHtmlAttribute(tag, 'data-scrambled-url');
+      if (scrambled) {
+        try {
+          const decoded = Buffer.from(scrambled, 'base64').toString('utf8');
+          const resolvedScrambled = resolveRelative(decoded);
+          if (resolvedScrambled) return resolvedScrambled;
+        } catch {
+          // ignore malformed base64
+        }
+      }
+      const href = resolveRelative(extractHtmlAttribute(tag, 'href'));
+      if (href) return href;
+    }
+  }
+
+  // 3. <meta http-equiv="refresh" content="...;url=...">
+  const metaMatches = html.matchAll(/<meta\b[^>]*>/gi);
+  for (const match of metaMatches) {
+    const tag = match[0];
+    const equiv = extractHtmlAttribute(tag, 'http-equiv');
+    if (equiv?.toLowerCase() === 'refresh') {
+      const content = extractHtmlAttribute(tag, 'content') || '';
+      const urlMatch = content.match(/url\s*=\s*['"]?([^'";\s>]+)['"]?/i);
+      const resolvedMeta = resolveRelative(urlMatch?.[1]);
+      if (resolvedMeta) return resolvedMeta;
+    }
+  }
+
+  // 4. Explicit <a download href="..."> or direct installer/archive links
+  const explicitDownloadLinks: string[] = [];
+  const extensionMatchedLinks: string[] = [];
+  for (const match of anchorMatches) {
+    const tag = match[0];
+    const href = resolveRelative(extractHtmlAttribute(tag, 'href'));
+    if (!href) continue;
+    if (/\bdownload\b/i.test(tag)) {
+      explicitDownloadLinks.push(href);
+    }
+    if (getPreferredExtensionRank(href) !== -1) {
+      extensionMatchedLinks.push(href);
+    }
+  }
+
+  if (extensionMatchedLinks.length > 0) {
+    return pickBestDownloadCandidate(extensionMatchedLinks);
+  }
+  if (explicitDownloadLinks.length > 0) {
+    return explicitDownloadLinks[0];
+  }
+
+  return null;
+}
+
 async function resolveGithubReleaseAssetUrl(rawUrl: string): Promise<string | null> {
   try {
     const u = new URL(rawUrl);
     const host = u.hostname.toLowerCase();
     if (host !== 'github.com' && host !== 'www.github.com') return null;
 
+    const expandedMatch = u.pathname.match(/^\/([^/]+)\/([^/]+)\/releases\/expanded_assets\/([^/]+)\/?$/);
     const tagMatch = u.pathname.match(/^\/([^/]+)\/([^/]+)\/releases\/tag\/([^/]+)\/?$/);
     const latestMatch = u.pathname.match(/^\/([^/]+)\/([^/]+)\/releases\/latest\/?$/);
     const rootReleasesMatch = u.pathname.match(/^\/([^/]+)\/([^/]+)\/releases\/?$/);
+    const repoRootMatch = u.pathname.match(/^\/([^/]+)\/([^/]+)\/?$/);
 
-    let apiUrl = '';
-    if (tagMatch) {
-      apiUrl = `https://api.github.com/repos/${encodeURIComponent(tagMatch[1])}/${encodeURIComponent(tagMatch[2])}/releases/tags/${encodeURIComponent(tagMatch[3])}`;
-    } else if (latestMatch || rootReleasesMatch) {
-      const owner = (latestMatch || rootReleasesMatch)![1];
-      const repo = (latestMatch || rootReleasesMatch)![2];
-      apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/latest`;
-    } else {
+    const owner = (expandedMatch || tagMatch || latestMatch || rootReleasesMatch || repoRootMatch)?.[1];
+    const repo = (expandedMatch || tagMatch || latestMatch || rootReleasesMatch || repoRootMatch)?.[2];
+    if (!owner || !repo) return null;
+
+    const reservedOwners = new Set([
+      'features',
+      'explore',
+      'topics',
+      'trending',
+      'collections',
+      'events',
+      'sponsors',
+      'settings',
+      'notifications',
+      'login',
+      'signup',
+      'pricing',
+      'enterprise',
+      'marketplace',
+      'about',
+      'orgs',
+    ]);
+    if (repoRootMatch && reservedOwners.has(owner.toLowerCase())) {
       return null;
     }
 
-    const resp = await fetch(apiUrl, {
-      redirect: 'manual',
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'NoxStudioStore/1.0',
-      },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!resp.ok) return null;
-    const json = (await resp.json().catch(() => null)) as {
-      assets?: Array<{ name?: string; browser_download_url?: string }>;
-    } | null;
-    const assets = Array.isArray(json?.assets) ? json.assets : [];
-    const preferredExt = ['.apk', '.aab', '.ipa', '.zip', '.exe', '.dmg', '.msi', '.deb', '.appimage'];
-    let selectedUrl: string | null = null;
-    for (const ext of preferredExt) {
-      const hit = assets.find((a) => a.name?.toLowerCase().endsWith(ext) && a.browser_download_url);
-      if (hit?.browser_download_url) {
-        selectedUrl = hit.browser_download_url;
-        break;
+    // Try GitHub REST API first (unless URL explicitly points to expanded_assets)
+    if (!expandedMatch) {
+      const apiUrl = tagMatch
+        ? `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/tags/${encodeURIComponent(tagMatch[3])}`
+        : `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/latest`;
+      try {
+        const resp = await fetch(apiUrl, {
+          redirect: 'manual',
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'NoxStudioStore/1.0',
+          },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (resp.ok) {
+          const json = (await resp.json().catch(() => null)) as {
+            assets?: Array<{ name?: string; browser_download_url?: string }>;
+          } | null;
+          const assets = Array.isArray(json?.assets) ? json.assets : [];
+          const assetUrls = assets
+            .map((a) => a.browser_download_url)
+            .filter((val): val is string => typeof val === 'string' && val.length > 0);
+          const best = pickBestDownloadCandidate(assetUrls);
+          if (best) {
+            const safeAsset = await assertSafePublicHttpUrl(best);
+            return safeAsset.toString();
+          }
+        } else {
+          await resp.body?.cancel().catch(() => {});
+        }
+      } catch {
+        // fall through to expanded_assets HTML fallback
       }
     }
-    if (!selectedUrl) {
-      selectedUrl = assets.find((a) => Boolean(a.browser_download_url))?.browser_download_url || null;
+
+    // Fallback: resolve tag via /releases/latest redirect (if needed) and scrape /releases/expanded_assets/<tag>
+    let targetTag = expandedMatch?.[3] || tagMatch?.[3] || '';
+    if (!targetTag) {
+      const latestPageUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/latest`;
+      const safeLatest = await assertSafePublicHttpUrl(latestPageUrl);
+      const latestResp = await fetch(safeLatest.toString(), {
+        redirect: 'manual',
+        headers: BROWSER_DOWNLOAD_HEADERS,
+        signal: AbortSignal.timeout(8000),
+      });
+      const location = latestResp.headers.get('location') || '';
+      await latestResp.body?.cancel().catch(() => {});
+      const redirectTagMatch = location.match(/\/releases\/tag\/([^/?#]+)/);
+      if (redirectTagMatch?.[1]) {
+        targetTag = decodeURIComponent(redirectTagMatch[1]);
+      }
     }
-    if (!selectedUrl) return null;
-    const safeAsset = await assertSafePublicHttpUrl(selectedUrl);
+
+    if (!targetTag) return null;
+
+    const expandedUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/expanded_assets/${encodeURIComponent(targetTag)}`;
+    const safeExpanded = await assertSafePublicHttpUrl(expandedUrl);
+    const expandedResp = await fetch(safeExpanded.toString(), {
+      redirect: 'manual',
+      headers: BROWSER_DOWNLOAD_HEADERS,
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!expandedResp.ok) {
+      await expandedResp.body?.cancel().catch(() => {});
+      return null;
+    }
+    const html = await readLimitedTextBody(expandedResp, 512 * 1024);
+    const downloadPathRegex = /href=["'](\/[^"'?#]+\/releases\/download\/[^"']+)["']/gi;
+    const foundAssets: string[] = [];
+    for (const match of html.matchAll(downloadPathRegex)) {
+      const rel = decodeHtmlEntities(match[1]);
+      foundAssets.push(`https://github.com${rel}`);
+    }
+    const bestHtmlAsset = pickBestDownloadCandidate(foundAssets);
+    if (!bestHtmlAsset) return null;
+    const safeAsset = await assertSafePublicHttpUrl(bestHtmlAsset);
     return safeAsset.toString();
   } catch {
     return null;
   }
 }
 
+function mergeSetCookieHeaders(
+  cookieJar: Map<string, Map<string, string>>,
+  host: string,
+  headers: Headers
+): void {
+  const getSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  const rawCookies = typeof getSetCookie === 'function' ? getSetCookie.call(headers) : [];
+  if (!rawCookies || rawCookies.length === 0) return;
+  let hostJar = cookieJar.get(host);
+  if (!hostJar) {
+    hostJar = new Map<string, string>();
+    cookieJar.set(host, hostJar);
+  }
+  for (const cookieStr of rawCookies) {
+    const firstPart = cookieStr.split(';')[0]?.trim();
+    if (!firstPart) continue;
+    const eqIdx = firstPart.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = firstPart.slice(0, eqIdx).trim();
+    const val = firstPart.slice(eqIdx + 1).trim();
+    if (key) {
+      hostJar.set(key, val);
+    }
+  }
+}
+
+function getCookieHeaderForHost(
+  cookieJar: Map<string, Map<string, string>>,
+  host: string
+): string | undefined {
+  const hostJar = cookieJar.get(host);
+  if (!hostJar || hostJar.size === 0) return undefined;
+  return Array.from(hostJar.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
 async function safeFetchDownloadUpstream(
   initialUrl: string,
-  timeoutMs = 20000
+  timeoutMs = 20000,
+  cookieJar: Map<string, Map<string, string>> = new Map()
 ): Promise<{ response: globalThis.Response; finalUrl: string }> {
   let currentUrl = initialUrl;
-  for (let hop = 0; hop < 6; hop += 1) {
+  for (let hop = 0; hop < 8; hop += 1) {
     const safeUrl = await assertSafePublicHttpUrl(currentUrl);
+    const host = safeUrl.hostname.toLowerCase();
+    const cookieHeader = getCookieHeaderForHost(cookieJar, host);
     const response = await fetch(safeUrl.toString(), {
       method: 'GET',
       redirect: 'manual',
       headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; NoxStudioStore/1.0)',
-        Accept: '*/*',
+        ...BROWSER_DOWNLOAD_HEADERS,
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
       },
       signal: AbortSignal.timeout(timeoutMs),
     });
+    mergeSetCookieHeaders(cookieJar, host, response.headers);
 
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location');
@@ -634,6 +948,74 @@ async function safeFetchDownloadUpstream(
     return { response, finalUrl: safeUrl.toString() };
   }
   throw new Error('Too many redirects while resolving download.');
+}
+
+async function resolveDirectDownloadTarget(
+  rawUrl: string,
+  timeoutMs: number
+): Promise<
+  | { ok: true; response: globalThis.Response; finalUrl: string; resolvedUrl: string }
+  | { ok: false; status: number; error: string }
+> {
+  const preNormalized = normalizeKnownDownloadUrl(rawUrl);
+  const safeInitial = await assertSafePublicHttpUrl(preNormalized || rawUrl);
+  let candidateUrl = safeInitial.toString();
+
+  const ghAsset = await resolveGithubReleaseAssetUrl(candidateUrl);
+  if (ghAsset) {
+    candidateUrl = ghAsset;
+  }
+
+  const cookieJar = new Map<string, Map<string, string>>();
+  const visited = new Set<string>();
+
+  for (let htmlHop = 0; htmlHop < 3; htmlHop += 1) {
+    if (visited.has(candidateUrl)) break;
+    visited.add(candidateUrl);
+
+    const { response, finalUrl } = await safeFetchDownloadUpstream(candidateUrl, timeoutMs, cookieJar);
+    if (response.ok && isDirectDownloadResponse(response)) {
+      return { ok: true, response, finalUrl, resolvedUrl: candidateUrl };
+    }
+
+    const ct = (response.headers.get('content-type') || '').toLowerCase();
+    const isHtml = ct.includes('text/html') || ct.includes('application/xhtml+xml');
+    if (response.ok && isHtml) {
+      const html = await readLimitedTextBody(response, 512 * 1024);
+      const nextCandidate = extractDownloadCandidateFromHtml(html, finalUrl);
+      if (nextCandidate) {
+        const normalizedNext = normalizeKnownDownloadUrl(nextCandidate);
+        const safeNext = await assertSafePublicHttpUrl(normalizedNext || nextCandidate);
+        const ghNext = await resolveGithubReleaseAssetUrl(safeNext.toString());
+        candidateUrl = ghNext || safeNext.toString();
+        continue;
+      }
+      return {
+        ok: false,
+        status: 422,
+        error: 'This link points to a webpage without a direct downloadable file.',
+      };
+    }
+
+    const upstreamStatus = response.status;
+    await response.body?.cancel().catch(() => {});
+    return {
+      ok: false,
+      status: upstreamStatus || 502,
+      error:
+        upstreamStatus === 404
+          ? 'Download file was not found at the provided link.'
+          : upstreamStatus === 401 || upstreamStatus === 403
+            ? 'The host blocked direct file download from this link.'
+            : 'Unable to fetch a downloadable file from this link.',
+    };
+  }
+
+  return {
+    ok: false,
+    status: 422,
+    error: 'Unable to locate a direct downloadable file at this link.',
+  };
 }
 
 function sanitizeDownloadFilename(rawName: string, fallback = 'app-download'): string {
@@ -1977,40 +2359,20 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      let safeNormalizedUrl = '';
       try {
-        const preNormalized = normalizeKnownDownloadUrl(rawUrl);
-        const safeInitial = await assertSafePublicHttpUrl(preNormalized || rawUrl);
-        safeNormalizedUrl = safeInitial.toString();
-
-        let candidateUrl = safeNormalizedUrl;
-        const ghAsset = await resolveGithubReleaseAssetUrl(candidateUrl);
-        if (ghAsset) {
-          candidateUrl = ghAsset;
-        }
-
-        const { response, finalUrl } = await safeFetchDownloadUpstream(candidateUrl, 12000);
-        const status = response.status;
-        const direct = response.ok && isDirectDownloadResponse(response);
-        const filename = extractFilenameFromHeadersAndUrl(response.headers, finalUrl, nameHint);
-        await response.body?.cancel().catch(() => {});
-
-        if (direct) {
+        const result = await resolveDirectDownloadTarget(rawUrl, 15000);
+        if (result.ok) {
+          const filename = extractFilenameFromHeadersAndUrl(
+            result.response.headers,
+            result.finalUrl,
+            nameHint
+          );
+          await result.response.body?.cancel().catch(() => {});
           res.json({
             downloadable: true,
             mode: 'proxy',
             filename,
-            proxyUrl: `/api/download?url=${encodeURIComponent(candidateUrl)}&name=${encodeURIComponent(filename)}`,
-          });
-          return;
-        }
-
-        if (status === 401 || status === 403 || status === 429) {
-          res.json({
-            downloadable: true,
-            mode: 'iframe',
-            filename,
-            directUrl: candidateUrl,
+            proxyUrl: `/api/download?url=${encodeURIComponent(result.resolvedUrl)}&name=${encodeURIComponent(filename)}`,
           });
           return;
         }
@@ -2018,13 +2380,12 @@ async function startServer(): Promise<void> {
         res.json({
           downloadable: false,
           mode: 'unavailable',
-          filename,
-          error: 'This link points to a webpage rather than a direct file download.',
+          filename: sanitizeDownloadFilename(nameHint || 'app-download'),
+          error: result.error,
         });
       } catch (err) {
         const msg = (err as Error)?.message || 'Unable to prepare download.';
         if (
-          !safeNormalizedUrl ||
           msg.includes('Invalid') ||
           msg.includes('permitted') ||
           msg.includes('restricted')
@@ -2033,10 +2394,10 @@ async function startServer(): Promise<void> {
           return;
         }
         res.json({
-          downloadable: true,
-          mode: 'iframe',
-          directUrl: safeNormalizedUrl,
+          downloadable: false,
+          mode: 'unavailable',
           filename: sanitizeDownloadFilename(nameHint || 'app-download'),
+          error: 'Unable to prepare a direct download from this link.',
         });
       }
     }
@@ -2061,22 +2422,15 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        const preNormalized = normalizeKnownDownloadUrl(rawUrl);
-        const safeInitial = await assertSafePublicHttpUrl(preNormalized || rawUrl);
-        let candidateUrl = safeInitial.toString();
-
-        const ghAsset = await resolveGithubReleaseAssetUrl(candidateUrl);
-        if (ghAsset) {
-          candidateUrl = ghAsset;
-        }
-
-        const { response, finalUrl } = await safeFetchDownloadUpstream(candidateUrl, 300000);
-        if (!response.ok || !response.body || !isDirectDownloadResponse(response)) {
-          await response.body?.cancel().catch(() => {});
-          res.status(422).json({ error: 'Upstream URL did not return a downloadable file.' });
+        const result = await resolveDirectDownloadTarget(rawUrl, 300000);
+        if (!result.ok || !result.response.body) {
+          res.status(422).json({
+            error: result.ok ? 'Upstream URL did not return a downloadable file.' : result.error,
+          });
           return;
         }
 
+        const { response, finalUrl } = result;
         const contentLengthRaw = response.headers.get('content-length');
         if (contentLengthRaw && /^\d+$/.test(contentLengthRaw) && Number(contentLengthRaw) > MAX_DOWNLOAD_BYTES) {
           await response.body?.cancel().catch(() => {});
@@ -2091,7 +2445,12 @@ async function startServer(): Promise<void> {
         res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Cache-Control', 'private, no-store');
-        if (contentLengthRaw && /^\d+$/.test(contentLengthRaw)) {
+        const upstreamEncoding = (response.headers.get('content-encoding') || '').trim().toLowerCase();
+        if (
+          (!upstreamEncoding || upstreamEncoding === 'identity') &&
+          contentLengthRaw &&
+          /^\d+$/.test(contentLengthRaw)
+        ) {
           res.setHeader('Content-Length', contentLengthRaw);
         }
 

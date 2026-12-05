@@ -40,6 +40,7 @@ import {
   setAppFeatured,
   syncAuthSession,
   clearServerSession,
+  isApiBackendUnavailableError,
   type AppPayload,
 } from '../lib/api';
 import { getSafeDisplayImageUrl } from '../lib/urlSafety';
@@ -131,9 +132,14 @@ export function AdminDashboard({ onNavigateStore }: AdminDashboardProps) {
         setAuthUser(fbUser);
       } catch (err) {
         if (!active) return;
-        setAuthError((err as Error)?.message || 'Failed to verify Google account session.');
-        setAuthUser(null);
-        await logoutGoogle().catch(() => {});
+        if (isApiBackendUnavailableError(err)) {
+          setAuthError(null);
+          setAuthUser(fbUser);
+        } else {
+          setAuthError((err as Error)?.message || 'Failed to verify Google account session.');
+          setAuthUser(null);
+          await logoutGoogle().catch(() => {});
+        }
       } finally {
         if (active) setAuthChecking(false);
       }
@@ -184,7 +190,13 @@ export function AdminDashboard({ onNavigateStore }: AdminDashboardProps) {
         return;
       }
       const idToken = await user.getIdToken();
-      await syncAuthSession(idToken);
+      try {
+        await syncAuthSession(idToken);
+      } catch (sessionErr) {
+        if (!isApiBackendUnavailableError(sessionErr)) {
+          throw sessionErr;
+        }
+      }
       setAuthUser(user);
       notify(`Signed in as ${user.displayName || user.email || 'Admin'}.`);
     } catch (err) {

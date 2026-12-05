@@ -17,6 +17,7 @@ import { OperationType, handleFirestoreError } from './firestoreErrors';
 import type { AppVersion, Category, StoreAd, StoreSettings, StudioApp } from '../types';
 
 let currentCsrfToken: string | null = null;
+let backendApiAvailable: boolean | null = null;
 
 export interface SessionUser {
   uid: string;
@@ -25,32 +26,75 @@ export interface SessionUser {
   picture: string;
 }
 
-export async function syncAuthSession(idToken: string): Promise<SessionUser | null> {
-  const res = await fetch('/api/admin/session', {
-    method: 'POST',
-    credentials: 'include',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-    body: JSON.stringify({ idToken }),
-  });
+export function isApiBackendUnavailableError(err: unknown): boolean {
+  const msg = (err as Error)?.message || '';
+  return (
+    msg.includes('API backend unavailable') ||
+    msg.includes('API endpoint not found') ||
+    msg.includes('API endpoint returned HTML') ||
+    msg.includes('Invalid JSON response') ||
+    msg.includes('Firestore Admin permission denied') ||
+    msg.includes('Could not load the default credentials') ||
+    msg.includes('PERMISSION_DENIED') ||
+    msg.includes('Failed to fetch') ||
+    msg.includes('NetworkError') ||
+    msg.includes('Load failed') ||
+    /Request failed \((404|405|500|502|503|504)\)/.test(msg) ||
+    /Session verification failed \((404|405|500|502|503|504)\)/.test(msg)
+  );
+}
 
-  const data = (await res.json().catch(() => ({}))) as {
+export async function syncAuthSession(idToken: string): Promise<SessionUser | null> {
+  let res: Response;
+  try {
+    res = await fetch('/api/admin/session', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: JSON.stringify({ idToken }),
+    });
+  } catch {
+    backendApiAvailable = false;
+    throw new Error('API backend unavailable on this host.');
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (
+    res.status === 404 ||
+    res.status === 405 ||
+    res.status >= 500 ||
+    contentType.includes('text/html')
+  ) {
+    backendApiAvailable = false;
+    throw new Error(`API backend unavailable (${res.status}).`);
+  }
+
+  const data = (await res.json().catch(() => null)) as {
     error?: string;
     csrfToken?: string;
     user?: SessionUser;
-  };
+  } | null;
+
+  if (!data) {
+    backendApiAvailable = false;
+    throw new Error('API backend unavailable (invalid response).');
+  }
+
   if (!res.ok) {
     throw new Error(data.error || `Session verification failed (${res.status})`);
   }
+  backendApiAvailable = true;
   currentCsrfToken = data.csrfToken || null;
   return data.user || null;
 }
 
 export async function clearServerSession(): Promise<void> {
   try {
+    if (backendApiAvailable === false) return;
     await fetch('/api/admin/logout', {
       method: 'POST',
       credentials: 'include',
@@ -68,6 +112,9 @@ export async function clearServerSession(): Promise<void> {
 }
 
 async function ensureSession(): Promise<void> {
+  if (backendApiAvailable === false) {
+    throw new Error('API backend unavailable on this host.');
+  }
   if (currentCsrfToken) return;
 
   if (auth.currentUser) {
@@ -80,13 +127,23 @@ async function ensureSession(): Promise<void> {
     credentials: 'include',
     headers: { Accept: 'application/json' },
   });
+  const contentType = res.headers.get('content-type') || '';
+  if (res.status === 404 || res.status === 405 || res.status >= 500 || contentType.includes('text/html')) {
+    backendApiAvailable = false;
+    throw new Error(`API backend unavailable (${res.status}).`);
+  }
   if (res.ok) {
     const data = (await res.json().catch(() => ({}))) as { csrfToken?: string };
+    backendApiAvailable = true;
     currentCsrfToken = data.csrfToken || null;
   }
 }
 
 async function apiFetch<T>(url: string, options: RequestInit = {}, isRetry = false): Promise<T> {
+  if (backendApiAvailable === false) {
+    throw new Error('API backend unavailable on this host.');
+  }
+
   const method = (options.method || 'GET').toUpperCase();
   const isMutation = method !== 'GET' && method !== 'HEAD';
 
@@ -105,11 +162,27 @@ async function apiFetch<T>(url: string, options: RequestInit = {}, isRetry = fal
     }
   }
 
-  const res = await fetch(url, {
-    ...options,
-    credentials: 'include',
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      credentials: 'include',
+      headers,
+    });
+  } catch {
+    backendApiAvailable = false;
+    throw new Error('API backend unavailable on this host.');
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (res.status === 404 || res.status === 405 || contentType.includes('text/html')) {
+    backendApiAvailable = false;
+    throw new Error(
+      contentType.includes('text/html')
+        ? 'API endpoint returned HTML instead of JSON.'
+        : 'API endpoint not found.'
+    );
+  }
 
   if ((res.status === 401 || res.status === 403) && !isRetry && (isMutation || auth.currentUser)) {
     currentCsrfToken = null;
@@ -122,7 +195,6 @@ async function apiFetch<T>(url: string, options: RequestInit = {}, isRetry = fal
     return apiFetch<T>(url, options, true);
   }
 
-  const contentType = res.headers.get('content-type') || '';
   const rawText = await res.text().catch(() => '');
   let data: Record<string, unknown> = {};
   if (rawText) {
@@ -130,20 +202,21 @@ async function apiFetch<T>(url: string, options: RequestInit = {}, isRetry = fal
       data = JSON.parse(rawText) as Record<string, unknown>;
     } catch {
       if (res.ok) {
-        throw new Error(
-          contentType.includes('text/html')
-            ? 'API endpoint returned HTML instead of JSON. Check server or API rewrite configuration.'
-            : 'Invalid JSON response received from server.'
-        );
+        backendApiAvailable = false;
+        throw new Error('Invalid JSON response received from server.');
       }
     }
   }
 
   if (!res.ok) {
+    if (res.status >= 500) {
+      backendApiAvailable = false;
+    }
     throw new Error(
       (typeof data.error === 'string' && data.error) || `Request failed (${res.status})`
     );
   }
+  backendApiAvailable = true;
   return data as T;
 }
 
@@ -167,14 +240,7 @@ function slugifyClient(input: string): string {
 
 function shouldFallbackToClientFirestore(err: unknown): boolean {
   if (!isAuthorizedAdminUser(auth.currentUser)) return false;
-  const msg = (err as Error)?.message || '';
-  return (
-    msg.includes('Firestore Admin permission denied') ||
-    msg.includes('Could not load the default credentials') ||
-    msg.includes('PERMISSION_DENIED') ||
-    msg.includes('API endpoint not found') ||
-    msg.includes('Request failed (500)')
-  );
+  return isApiBackendUnavailableError(err);
 }
 
 function mapAppSnapshotDoc(id: string, data: Record<string, unknown>): StudioApp {
@@ -627,7 +693,7 @@ export async function saveStoreSettings(
       supportEmail: payload.supportEmail.trim(),
       primaryCtaLabel: payload.primaryCtaLabel.trim() || 'Get App',
       maintenanceMode: Boolean(payload.maintenanceMode),
-      featuredLimit: Math.min(24, Math.max(1, Number(payload.featuredLimit) || 6)),
+      featuredLimit: Math.min(24, Math.max(1, Math.round(Number(payload.featuredLimit) || 6))),
       updatedAt: serverTimestamp(),
     };
     try {
@@ -670,15 +736,24 @@ export async function uploadImageToBackend(
   });
 
   onProgress?.(45);
-  const res = await apiFetch<{ url: string }>('/api/admin/upload-image', {
-    method: 'POST',
-    body: JSON.stringify({
-      imageBase64: base64,
-      name: file.name.replace(/\.[^.]+$/, ''),
-    }),
-  });
-  onProgress?.(100);
-  return res.url;
+  try {
+    const res = await apiFetch<{ url: string }>('/api/admin/upload-image', {
+      method: 'POST',
+      body: JSON.stringify({
+        imageBase64: base64,
+        name: file.name.replace(/\.[^.]+$/, ''),
+      }),
+    });
+    onProgress?.(100);
+    return res.url;
+  } catch (err) {
+    if (isApiBackendUnavailableError(err)) {
+      throw new Error(
+        'Image upload server is unavailable on static hosting. Paste a direct image URL (https://...) instead.'
+      );
+    }
+    throw err;
+  }
 }
 
 export async function resolveImageUrl(rawUrl: string): Promise<string> {

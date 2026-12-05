@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
   Download,
+  ExternalLink,
   Loader2,
   Share2,
   X,
@@ -18,32 +20,116 @@ interface StoreAppDetailPageProps {
   onShare: (app: StudioApp) => void;
 }
 
-function triggerHiddenAnchorDownload(url: string, filename?: string): void {
-  if (!url.startsWith('/api/download?')) return;
+const DIRECT_FILE_EXTENSIONS = [
+  '.apk',
+  '.aab',
+  '.xapk',
+  '.ipa',
+  '.zip',
+  '.exe',
+  '.msi',
+  '.dmg',
+  '.pkg',
+  '.deb',
+  '.rpm',
+  '.appimage',
+  '.tar.gz',
+  '.7z',
+];
+
+const STORE_HOSTS = new Set([
+  'play.google.com',
+  'apps.apple.com',
+  'itunes.apple.com',
+  'f-droid.org',
+  'galaxystore.samsung.com',
+  'apps.microsoft.com',
+]);
+
+function normalizeDirectDownloadUrlClient(rawUrl: string): {
+  kind: 'store' | 'direct' | 'proxy';
+  url: string;
+} | null {
+  const safeUrl = getSafeHttpUrl(rawUrl);
+  if (!safeUrl) return null;
+
+  try {
+    const u = new URL(safeUrl);
+    const host = u.hostname.toLowerCase();
+    const pathname = u.pathname.toLowerCase();
+
+    if (STORE_HOSTS.has(host)) {
+      return { kind: 'store', url: safeUrl };
+    }
+
+    if (host === 'drive.google.com') {
+      const fileMatch = u.pathname.match(/\/file\/d\/([^/]+)/);
+      const id = fileMatch?.[1] || u.searchParams.get('id');
+      if (id) {
+        return {
+          kind: 'direct',
+          url: `https://drive.usercontent.google.com/download?id=${encodeURIComponent(id)}&export=download&confirm=t`,
+        };
+      }
+      return { kind: 'direct', url: safeUrl };
+    }
+
+    if (host === 'drive.usercontent.google.com') {
+      if (!u.searchParams.has('export')) u.searchParams.set('export', 'download');
+      if (!u.searchParams.has('confirm')) u.searchParams.set('confirm', 't');
+      return { kind: 'direct', url: u.toString() };
+    }
+
+    if (host === 'www.dropbox.com' || host === 'dropbox.com' || host === 'dl.dropboxusercontent.com') {
+      u.searchParams.set('dl', '1');
+      return { kind: 'direct', url: u.toString() };
+    }
+
+    if (host === 'github.com' || host === 'www.github.com') {
+      const blobMatch = u.pathname.match(/^\/([^/]+)\/([^/]+)\/blob\/(.+)$/);
+      if (blobMatch) {
+        return {
+          kind: 'direct',
+          url: `https://github.com/${blobMatch[1]}/${blobMatch[2]}/raw/${blobMatch[3]}`,
+        };
+      }
+      if (/^\/[^/]+\/[^/]+\/(?:releases\/download|raw)\//.test(u.pathname)) {
+        return { kind: 'direct', url: safeUrl };
+      }
+    }
+
+    if (
+      host === 'objects.githubusercontent.com' ||
+      host === 'raw.githubusercontent.com' ||
+      host === 'release-assets.githubusercontent.com'
+    ) {
+      return { kind: 'direct', url: safeUrl };
+    }
+
+    if (DIRECT_FILE_EXTENSIONS.some((ext) => pathname.endsWith(ext))) {
+      return { kind: 'direct', url: safeUrl };
+    }
+
+    return { kind: 'proxy', url: safeUrl };
+  } catch {
+    return null;
+  }
+}
+
+function triggerAnchorDownload(url: string, options?: { filename?: string; newTab?: boolean }): void {
   const anchor = document.createElement('a');
   anchor.href = url;
-  if (filename) {
-    anchor.download = filename;
+  if (options?.newTab) {
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+  }
+  if (options?.filename) {
+    anchor.download = options.filename;
   }
   anchor.style.display = 'none';
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
-}
-
-function triggerHiddenIframeDownload(url: string): void {
-  const safeUrl = getSafeHttpUrl(url);
-  if (!safeUrl) return;
-  const iframe = document.createElement('iframe');
-  iframe.style.display = 'none';
-  iframe.setAttribute('aria-hidden', 'true');
-  iframe.src = safeUrl;
-  document.body.appendChild(iframe);
-  setTimeout(() => {
-    if (iframe.parentNode) {
-      iframe.parentNode.removeChild(iframe);
-    }
-  }, 60000);
 }
 
 export function StoreAppDetailPage({
@@ -57,8 +143,10 @@ export function StoreAppDetailPage({
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [downloadFeedback, setDownloadFeedback] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<{ message: string; fallbackUrl?: string } | null>(null);
 
   const iconSrc = getSafeDisplayImageUrl(app.iconUrl);
+  const latestClassified = normalizeDirectDownloadUrlClient(app.externalUrl);
   const screenshots = Array.isArray(app.screenshots)
     ? app.screenshots
         .map((src) => getSafeDisplayImageUrl(src))
@@ -71,6 +159,7 @@ export function StoreAppDetailPage({
     setLightboxIndex(null);
     setDownloadingKey(null);
     setDownloadFeedback(null);
+    setDownloadError(null);
   }, [app.id, app.iconUrl, app.screenshots]);
 
   useEffect(() => {
@@ -79,23 +168,43 @@ export function StoreAppDetailPage({
     return () => clearTimeout(t);
   }, [downloadFeedback]);
 
-  async function handleSamePageDownload(rawUrl: string, nameHint: string, key: string) {
-    const safeUrl = getSafeHttpUrl(rawUrl);
-    if (!safeUrl) {
+  async function handleProxyDownload(rawUrl: string, nameHint: string, key: string) {
+    const classified = normalizeDirectDownloadUrlClient(rawUrl);
+    if (!classified) {
+      setDownloadError({ message: 'Download link is unavailable or invalid.' });
       setDownloadFeedback('Download link is unavailable.');
+      return;
+    }
+
+    if (classified.kind === 'store' || classified.kind === 'direct') {
+      setDownloadError(null);
+      triggerAnchorDownload(classified.url, { newTab: true });
+      setDownloadFeedback(
+        classified.kind === 'store' ? 'Opening store listing...' : 'Starting download...'
+      );
       return;
     }
 
     setDownloadingKey(key);
     setDownloadFeedback(null);
+    setDownloadError(null);
     try {
       const res = await fetch(
-        `/api/download/prepare?url=${encodeURIComponent(safeUrl)}&name=${encodeURIComponent(nameHint)}`,
+        `/api/download/prepare?url=${encodeURIComponent(classified.url)}&name=${encodeURIComponent(nameHint)}`,
         { headers: { Accept: 'application/json' } }
       );
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setDownloadError({
+          message: 'Direct download server is unavailable here. Use the link below to open the download page directly.',
+          fallbackUrl: classified.url,
+        });
+        return;
+      }
+
       const data = (await res.json().catch(() => null)) as {
         downloadable?: boolean;
-        mode?: 'proxy' | 'iframe' | 'unavailable';
+        mode?: 'proxy' | 'direct' | 'unavailable';
         proxyUrl?: string;
         directUrl?: string;
         filename?: string;
@@ -108,32 +217,38 @@ export function StoreAppDetailPage({
         typeof data.proxyUrl === 'string' &&
         data.proxyUrl.startsWith('/api/download?')
       ) {
-        triggerHiddenAnchorDownload(data.proxyUrl, data.filename);
+        triggerAnchorDownload(data.proxyUrl, { filename: data.filename });
         setDownloadFeedback(
           data.filename ? `Downloading ${data.filename}...` : 'Download started.'
         );
         return;
       }
 
-      const safeDirectUrl = getSafeHttpUrl(data?.directUrl);
-      if (res.ok && data?.mode === 'iframe' && safeDirectUrl) {
-        triggerHiddenIframeDownload(safeDirectUrl);
-        setDownloadFeedback('Starting download...');
-        return;
-      }
-
-      if (data?.mode === 'unavailable' || (res.status >= 400 && res.status < 500)) {
+      const safeDirect = getSafeHttpUrl(data?.directUrl);
+      if (res.ok && data?.mode === 'direct' && safeDirect) {
+        triggerAnchorDownload(safeDirect, { newTab: true, filename: data.filename });
         setDownloadFeedback(
-          data?.error || 'This download link is unavailable or restricted.'
+          data.filename ? `Downloading ${data.filename}...` : 'Starting download...'
         );
         return;
       }
 
-      triggerHiddenIframeDownload(safeUrl);
-      setDownloadFeedback('Starting download...');
+      if (res.status === 400) {
+        setDownloadError({
+          message: data?.error || 'This download link is invalid or blocked.',
+        });
+        return;
+      }
+
+      setDownloadError({
+        message: data?.error || 'Could not start an automatic file download from this link.',
+        fallbackUrl: classified.url,
+      });
     } catch {
-      triggerHiddenIframeDownload(safeUrl);
-      setDownloadFeedback('Starting download...');
+      setDownloadError({
+        message: 'Unable to reach the download server right now. You can open the download link directly below.',
+        fallbackUrl: classified.url,
+      });
     } finally {
       setDownloadingKey(null);
     }
@@ -211,30 +326,89 @@ export function StoreAppDetailPage({
         </section>
 
         {/* Action Buttons */}
-        <section className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-          <button
-            type="button"
-            disabled={downloadingKey !== null}
-            onClick={() =>
-              void handleSamePageDownload(
-                app.externalUrl,
-                `${app.slug || app.name || 'app'}-v${app.version || '1.0.0'}`,
-                'latest'
-              )
-            }
-            className="flex-1 sm:flex-initial sm:min-w-[240px] min-h-[48px] px-6 py-3 bg-[linear-gradient(135deg,#7D2AE8_0%,#00C4CC_100%)] hover:opacity-95 active:scale-[0.99] text-white text-sm sm:text-base font-semibold rounded-full transition-all flex items-center justify-center gap-2.5 whitespace-nowrap shadow-sm cursor-pointer disabled:opacity-70"
-          >
-            {downloadingKey === 'latest' ? (
-              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+        <section className="space-y-3">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+            {!latestClassified ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setDownloadError({ message: 'Download link is unavailable.' });
+                  setDownloadFeedback('Download link is unavailable.');
+                }}
+                className="flex-1 sm:flex-initial sm:min-w-[240px] min-h-[48px] px-6 py-3 bg-[#E2E8F0] text-[#64748B] text-sm sm:text-base font-semibold rounded-full flex items-center justify-center gap-2.5 whitespace-nowrap cursor-not-allowed"
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>{ctaLabel || 'Download'}</span>
+              </button>
+            ) : latestClassified.kind === 'store' || latestClassified.kind === 'direct' ? (
+              <a
+                href={latestClassified.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex-1 sm:flex-initial sm:min-w-[240px] min-h-[48px] px-6 py-3 bg-[linear-gradient(135deg,#7D2AE8_0%,#00C4CC_100%)] hover:opacity-95 active:scale-[0.99] text-white text-sm sm:text-base font-semibold rounded-full transition-all flex items-center justify-center gap-2.5 whitespace-nowrap shadow-sm cursor-pointer"
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>{ctaLabel || 'Download'}</span>
+              </a>
             ) : (
-              <Download className="w-4 h-4 shrink-0" />
+              <button
+                type="button"
+                disabled={downloadingKey !== null}
+                onClick={() =>
+                  void handleProxyDownload(
+                    app.externalUrl,
+                    `${app.slug || app.name || 'app'}-v${app.version || '1.0.0'}`,
+                    'latest'
+                  )
+                }
+                className="flex-1 sm:flex-initial sm:min-w-[240px] min-h-[48px] px-6 py-3 bg-[linear-gradient(135deg,#7D2AE8_0%,#00C4CC_100%)] hover:opacity-95 active:scale-[0.99] text-white text-sm sm:text-base font-semibold rounded-full transition-all flex items-center justify-center gap-2.5 whitespace-nowrap shadow-sm cursor-pointer disabled:opacity-70"
+              >
+                {downloadingKey === 'latest' ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : (
+                  <Download className="w-4 h-4 shrink-0" />
+                )}
+                <span>
+                  {downloadingKey === 'latest'
+                    ? 'Preparing download...'
+                    : ctaLabel || 'Download'}
+                </span>
+              </button>
             )}
-            <span>
-              {downloadingKey === 'latest'
-                ? 'Starting download...'
-                : ctaLabel || 'Download'}
-            </span>
-          </button>
+          </div>
+
+          {downloadError && (
+            <div
+              role="alert"
+              className="flex items-start justify-between gap-3 p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs sm:text-sm text-[#991B1B]"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#DC2626]" />
+                <div className="space-y-2 min-w-0">
+                  <p>{downloadError.message}</p>
+                  {downloadError.fallbackUrl && (
+                    <a
+                      href={downloadError.fallbackUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 font-semibold text-[#7D2AE8] hover:underline"
+                    >
+                      <span>Open download link</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDownloadError(null)}
+                aria-label="Dismiss download error"
+                className="p-1 text-[#991B1B]/70 hover:text-[#991B1B] cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
         </section>
 
         {/* App Metadata Strip (Latest Version & Updated Date) */}
@@ -317,54 +491,78 @@ export function StoreAppDetailPage({
             </div>
 
             <div className="bg-white border border-[#EAECF0] rounded-2xl divide-y divide-[#EAECF0] overflow-hidden">
-              {app.versions.map((ver, idx) => (
-                <div
-                  key={ver.id || `${ver.version}-${idx}`}
-                  className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[#F8FAFC] transition-colors"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-bold font-mono tabular-nums text-[#0F172A]">
-                        v{ver.version}
-                      </span>
-                      <span className="text-xs text-[#64748B]">
-                        {ver.releasedAt
-                          ? new Date(ver.releasedAt).toLocaleDateString()
-                          : ''}
-                      </span>
+              {app.versions.map((ver, idx) => {
+                const verClassified = normalizeDirectDownloadUrlClient(ver.externalUrl);
+                const verKey = ver.id || `ver-${idx}`;
+                return (
+                  <div
+                    key={ver.id || `${ver.version}-${idx}`}
+                    className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[#F8FAFC] transition-colors"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold font-mono tabular-nums text-[#0F172A]">
+                          v{ver.version}
+                        </span>
+                        <span className="text-xs text-[#64748B]">
+                          {ver.releasedAt
+                            ? new Date(ver.releasedAt).toLocaleDateString()
+                            : ''}
+                        </span>
+                      </div>
+                      {ver.releaseNotes && (
+                        <p className="text-xs text-[#475569] mt-0.5 line-clamp-2">
+                          {ver.releaseNotes}
+                        </p>
+                      )}
                     </div>
-                    {ver.releaseNotes && (
-                      <p className="text-xs text-[#475569] mt-0.5 line-clamp-2">
-                        {ver.releaseNotes}
-                      </p>
+
+                    {!verClassified ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDownloadError({ message: 'Download link is unavailable.' });
+                          setDownloadFeedback('Download link is unavailable.');
+                        }}
+                        className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#F1F5F9] text-[#94A3B8] text-xs font-semibold whitespace-nowrap cursor-not-allowed"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download</span>
+                      </button>
+                    ) : verClassified.kind === 'store' || verClassified.kind === 'direct' ? (
+                      <a
+                        href={verClassified.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#F5F0FF] hover:bg-[#EDE9FE] text-[#7D2AE8] text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download</span>
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={downloadingKey !== null}
+                        onClick={() =>
+                          void handleProxyDownload(
+                            ver.externalUrl,
+                            `${app.slug || app.name || 'app'}-v${ver.version}`,
+                            verKey
+                          )
+                        }
+                        className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#F5F0FF] hover:bg-[#EDE9FE] text-[#7D2AE8] text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+                      >
+                        {downloadingKey === verKey ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>{downloadingKey === verKey ? 'Preparing...' : 'Download'}</span>
+                      </button>
                     )}
                   </div>
-
-                  <button
-                    type="button"
-                    disabled={downloadingKey !== null}
-                    onClick={() =>
-                      void handleSamePageDownload(
-                        ver.externalUrl,
-                        `${app.slug || app.name || 'app'}-v${ver.version}`,
-                        ver.id || `ver-${idx}`
-                      )
-                    }
-                    className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#F5F0FF] hover:bg-[#EDE9FE] text-[#7D2AE8] text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
-                  >
-                    {downloadingKey === (ver.id || `ver-${idx}`) ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Download className="w-3.5 h-3.5" />
-                    )}
-                    <span>
-                      {downloadingKey === (ver.id || `ver-${idx}`)
-                        ? 'Starting...'
-                        : 'Download'}
-                    </span>
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         )}

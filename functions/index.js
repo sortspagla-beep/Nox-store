@@ -14,6 +14,7 @@ const {
 } = require('./middleware');
 const { createAdminRouter } = require('./adminApps');
 const { createImageUploadRouter } = require('./imageUpload');
+const { createDownloadRouter } = require('./download');
 
 if (getApps().length === 0) {
   // Uses Cloud Functions runtime Application Default Credentials automatically.
@@ -54,6 +55,7 @@ app.use((req, res, next) => {
 
 const apiRouter = express.Router();
 apiRouter.use(verifyOriginAndHeaders);
+apiRouter.use('/download', createRateLimiter('download', 60, 60 * 1000), createDownloadRouter());
 apiRouter.get('/admin/session', handleSessionIssue);
 apiRouter.post('/admin/session', createRateLimiter('session', 20, 15 * 60 * 1000), handleSessionCreate);
 apiRouter.post('/admin/logout', handleLogout);

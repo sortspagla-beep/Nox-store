@@ -32,18 +32,20 @@ export async function signInWithGoogle(): Promise<User> {
     return result.user;
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
+    const message = (err as Error)?.message || '';
     if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
       throw new Error('Google sign-in popup was closed before completing.');
     }
     if (code === 'auth/popup-blocked') {
       throw new Error('Popup was blocked by your browser. Allow popups for this site and try again.');
     }
-    if (code === 'auth/unauthorized-domain') {
+    if (code === 'auth/unauthorized-domain' || message.includes('auth/unauthorized-domain')) {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
       throw new Error(
-        `Domain "${window.location.hostname}" is not authorized in Firebase Authentication. Add it under Firebase Console → Authentication → Settings → Authorized domains.`
+        `Domain "${host}" is not authorized for Google Sign-In. Add "${host}" in Firebase Console > Authentication > Settings > Authorized domains, then try signing in again.`
       );
     }
-    throw new Error((err as Error)?.message || 'Google sign-in failed.');
+    throw new Error(message || 'Google sign-in failed.');
   }
 }
 
