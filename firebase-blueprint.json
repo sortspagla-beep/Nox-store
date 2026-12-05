@@ -1,0 +1,118 @@
+{
+  "entities": {
+    "App": {
+      "title": "App",
+      "description": "Application listing displayed in Nox Studio Store and managed in Nox Studio Control.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Application display name" },
+        "slug": { "type": "string", "description": "URL-safe unique identifier slug" },
+        "iconUrl": { "type": "string", "description": "Direct URL to application icon" },
+        "shortDescription": { "type": "string", "description": "Concise summary shown in store previews" },
+        "fullDescription": { "type": "string", "description": "Detailed application description" },
+        "category": { "type": "string", "description": "Collection or category label" },
+        "screenshots": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "List of screenshot image URLs"
+        },
+        "externalUrl": { "type": "string", "description": "External download or launch URL for latest version" },
+        "version": { "type": "string", "description": "Latest semantic or build version string" },
+        "latestReleaseNotes": { "type": "string", "description": "Optional release notes for the latest version" },
+        "versions": {
+          "type": "array",
+          "description": "Archived previous release entries",
+          "items": { "type": "object" }
+        },
+        "featured": { "type": "boolean", "description": "Whether the app appears in featured collections" },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "published"],
+          "description": "Publication visibility status"
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "iconUrl", "shortDescription", "fullDescription", "category", "externalUrl", "version", "featured", "status"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Store collection or category used to group applications.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "slug": { "type": "string" },
+        "description": { "type": "string" },
+        "order": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "order"]
+    },
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Public storefront configuration document.",
+      "type": "object",
+      "properties": {
+        "storeName": { "type": "string" },
+        "tagline": { "type": "string" },
+        "announcementText": { "type": "string" },
+        "supportEmail": { "type": "string" },
+        "primaryCtaLabel": { "type": "string" },
+        "maintenanceMode": { "type": "boolean" },
+        "featuredLimit": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeName", "primaryCtaLabel", "maintenanceMode", "featuredLimit"]
+    },
+    "Ad": {
+      "title": "Ad",
+      "description": "Admin-controlled promotional popup ad displayed on Nox Studio Store.",
+      "type": "object",
+      "properties": {
+        "adType": {
+          "type": "string",
+          "enum": ["image", "text", "both"],
+          "description": "Whether the ad displays an image, text, or both"
+        },
+        "imageUrl": {
+          "type": "string",
+          "description": "External image URL or compressed base64 image data URI"
+        },
+        "textContent": {
+          "type": "string",
+          "description": "Headline or promotional message text"
+        },
+        "targetUrl": {
+          "type": "string",
+          "description": "Optional clickable destination URL opened in a new tab"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Controls whether the ad is actively shown on the storefront"
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adType", "imageUrl", "textContent", "targetUrl", "active", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/apps/{appId}": {
+      "schema": { "$ref": "#/entities/App" },
+      "description": "Store applications; public read allowed only when status == 'published'"
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Store categories; public read allowed"
+    },
+    "/storeSettings/public": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "Public storefront configuration; public read allowed"
+    },
+    "/ads/{adId}": {
+      "schema": { "$ref": "#/entities/Ad" },
+      "description": "Promotional storefront ads; public read allowed, writes restricted strictly to authorized admin"
+    }
+  }
+}

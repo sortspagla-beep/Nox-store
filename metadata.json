@@ -1,0 +1,8 @@
+{
+  "name": "Remix Nox Studio Control",
+  "description": "A secure, private administrative dashboard for managing Nox Studio Store applications, data, and settings via Firebase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

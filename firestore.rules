@@ -1,0 +1,184 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthorizedAdmin() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'sortspagla@gmail.com';
+    }
+
+    function isValidApp(data, isCreate) {
+      return data.keys().hasAll([
+          'name', 'slug', 'iconUrl', 'shortDescription', 'fullDescription',
+          'category', 'screenshots', 'externalUrl', 'version',
+          'featured', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'slug', 'iconUrl', 'shortDescription', 'fullDescription',
+          'category', 'screenshots', 'externalUrl', 'version',
+          'latestReleaseNotes', 'versions', 'featured', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 128
+        && data.slug.matches('^[a-z0-9]+(-[a-z0-9]+)*$')
+        && data.iconUrl is string && data.iconUrl.size() > 0 && data.iconUrl.size() <= 2048
+        && (data.iconUrl.matches('^https?://.+') || data.iconUrl.matches('^/uploads/[a-f0-9-]+\\.(png|jpg|webp|gif)$'))
+        && data.shortDescription is string && data.shortDescription.size() >= 5 && data.shortDescription.size() <= 220
+        && data.fullDescription is string && data.fullDescription.size() >= 10 && data.fullDescription.size() <= 8000
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 60
+        && data.screenshots is list && data.screenshots.size() <= 12
+        && data.externalUrl is string && data.externalUrl.size() > 0 && data.externalUrl.size() <= 2048
+        && data.externalUrl.matches('^https?://.+')
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 32
+        && (!('latestReleaseNotes' in data) || (data.latestReleaseNotes is string && data.latestReleaseNotes.size() <= 1000))
+        && (!('versions' in data) || (data.versions is list && data.versions.size() <= 50))
+        && data.featured is bool
+        && data.status in ['draft', 'published']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!isCreate || (data.createdAt == request.time && data.updatedAt == request.time))
+        && (isCreate || (data.createdAt == resource.data.createdAt && data.updatedAt == request.time));
+    }
+
+    function isValidCategory(data, isCreate) {
+      return data.keys().hasAll(['name', 'slug', 'description', 'order', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'slug', 'description', 'order', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 50
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 80
+        && data.slug.matches('^[a-z0-9]+(-[a-z0-9]+)*$')
+        && data.description is string && data.description.size() <= 500
+        && data.order is number
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!isCreate || (data.createdAt == request.time && data.updatedAt == request.time))
+        && (isCreate || (data.createdAt == resource.data.createdAt && data.updatedAt == request.time));
+    }
+
+    function isValidStoreSettings(data) {
+      return data.keys().hasAll([
+          'storeName', 'tagline', 'announcementText', 'supportEmail',
+          'primaryCtaLabel', 'maintenanceMode', 'featuredLimit', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'storeName', 'tagline', 'announcementText', 'supportEmail',
+          'primaryCtaLabel', 'maintenanceMode', 'featuredLimit', 'updatedAt'
+        ])
+        && data.storeName is string && data.storeName.size() >= 2 && data.storeName.size() <= 80
+        && data.tagline is string && data.tagline.size() <= 200
+        && data.announcementText is string && data.announcementText.size() <= 500
+        && data.supportEmail is string && data.supportEmail.size() <= 120
+        && (data.supportEmail == '' || data.supportEmail.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$'))
+        && data.primaryCtaLabel is string && data.primaryCtaLabel.size() >= 1 && data.primaryCtaLabel.size() <= 40
+        && data.maintenanceMode is bool
+        && data.featuredLimit is int && data.featuredLimit >= 1 && data.featuredLimit <= 24
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidAdImage(val) {
+      return val is string
+        && val.size() <= 750000
+        && (
+          val == ''
+          || val.matches('^https?://.+')
+          || val.matches('^data:image/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$')
+        );
+    }
+
+    function isValidAdTargetUrl(val) {
+      return val is string
+        && val.size() <= 2048
+        && (val == '' || val.matches('^https?://.+'));
+    }
+
+    function isValidAd(data, isCreate) {
+      return data.keys().hasAll(['adType', 'imageUrl', 'textContent', 'targetUrl', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['adType', 'imageUrl', 'textContent', 'targetUrl', 'active', 'createdAt', 'updatedAt'])
+        && data.adType in ['image', 'text', 'both']
+        && isValidAdImage(data.imageUrl)
+        && data.textContent is string
+        && data.textContent.size() <= 500
+        && isValidAdTargetUrl(data.targetUrl)
+        && data.active is bool
+        && (data.adType != 'image' || data.imageUrl.size() > 0)
+        && (data.adType != 'text' || data.textContent.size() > 0)
+        && (data.adType != 'both' || (data.imageUrl.size() > 0 && data.textContent.size() > 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!isCreate || (data.createdAt == request.time && data.updatedAt == request.time))
+        && (isCreate || (data.createdAt == resource.data.createdAt && data.updatedAt == request.time));
+    }
+
+    // Public Nox Studio Store reads published apps; authorized admin may read all & manage apps
+    match /apps/{appId} {
+      allow read: if isAuthorizedAdmin() || resource.data.status == 'published';
+      allow create: if isAuthorizedAdmin()
+        && appId.size() > 0
+        && appId.size() <= 128
+        && !appId.matches('.*(\\s|\\.\\.).*')
+        && isValidApp(request.resource.data, true);
+      allow update: if isAuthorizedAdmin()
+        && isValidApp(request.resource.data, false);
+      allow delete: if isAuthorizedAdmin();
+    }
+
+    // Public Nox Studio Store reads categories; authorized admin may manage categories
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow create: if isAuthorizedAdmin()
+        && categoryId.size() > 0
+        && categoryId.size() <= 128
+        && !categoryId.matches('.*(\\s|\\.\\.).*')
+        && isValidCategory(request.resource.data, true);
+      allow update: if isAuthorizedAdmin()
+        && isValidCategory(request.resource.data, false);
+      allow delete: if isAuthorizedAdmin();
+    }
+
+    // Public storefront settings only; authorized admin may update public settings
+    match /storeSettings/public {
+      allow read: if true;
+      allow create, update: if isAuthorizedAdmin()
+        && isValidStoreSettings(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /storeSettings/{docId} {
+      allow read, write: if false;
+    }
+
+    // Private server-only collections (sessions, rate limits, admin config)
+    match /adminSessions/{sessionId} {
+      allow read, write: if false;
+    }
+
+    match /rateLimits/{key} {
+      allow read, write: if false;
+    }
+
+    match /adminConfig/{docId} {
+      allow read, write: if false;
+    }
+
+    // Promotional Storefront Ads: public read, admin-only validated write
+    match /ads/{adId} {
+      allow read: if true;
+      allow create: if isAuthorizedAdmin()
+        && adId.size() > 0
+        && adId.size() <= 128
+        && !adId.matches('.*(\\s|\\.\\.).*')
+        && isValidAd(request.resource.data, true);
+      allow update: if isAuthorizedAdmin()
+        && isValidAd(request.resource.data, false);
+      allow delete: if isAuthorizedAdmin();
+    }
+
+    // Deny all other paths by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

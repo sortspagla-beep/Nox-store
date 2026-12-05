@@ -1,0 +1,15 @@
+{
+  "name": "nox-studio-control-functions",
+  "private": true,
+  "description": "Authenticated Cloud Functions backend for Nox Studio Control",
+  "main": "index.js",
+  "engines": {
+    "node": "20"
+  },
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "express": "^4.21.2",
+    "firebase-admin": "^13.0.1",
+    "firebase-functions": "^6.3.2"
+  }
+}

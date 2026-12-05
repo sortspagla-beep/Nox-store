@@ -1,0 +1,14 @@
+{
+  "projects": {
+    "default": "nox-2-a3244"
+  },
+  "targets": {
+    "nox-2-a3244": {
+      "hosting": {
+        "nox-control": [
+          "nox-control"
+        ]
+      }
+    }
+  }
+}
