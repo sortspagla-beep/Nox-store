@@ -1,12 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Upload, X, RefreshCw, CheckCircle2, AlertCircle, Image as ImageIcon } from 'lucide-react';
-import { uploadImageToBackend } from '../lib/api';
+import { MAX_IMAGE_UPLOAD_BYTES, uploadImageToBackend } from '../lib/api';
 import { getSafeDisplayImageUrl } from '../lib/urlSafety';
 
 async function prepareImageFile(file: File): Promise<File> {
   const supported = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
   if (file.type === 'image/gif') return file;
-  if (supported.includes(file.type) && file.size <= 3.5 * 1024 * 1024) {
+  if (supported.includes(file.type) && file.size <= MAX_IMAGE_UPLOAD_BYTES) {
     return file;
   }
 
@@ -204,7 +204,7 @@ export function SingleImageUploader({
           </div>
 
           <p className="text-xs text-[#A3ADC0]/70">
-            Drag and drop an image file here, or choose a file from your device. Uploads go to Telegram.
+            Drag and drop an image file here, or choose a file from your device. Max 20 MB. Uploads go to Telegram.
           </p>
 
           {uploading && (
@@ -272,9 +272,10 @@ export function MultiScreenshotUploader({
       for (let i = 0; i < files.length; i += 1) {
         const file = files[i];
         if (!file.type.startsWith('image/')) continue;
-        setProgress(Math.round(((i + 0.5) / files.length) * 100));
         const prepared = await prepareImageFile(file);
-        const url = await uploadImageToBackend(prepared);
+        const url = await uploadImageToBackend(prepared, (percent) =>
+          setProgress(Math.round(((i + percent / 100) / files.length) * 100))
+        );
         added.push(url);
       }
       if (added.length > 0) {
@@ -398,7 +399,7 @@ export function MultiScreenshotUploader({
           Drop screenshot files here or click to browse from your device
         </p>
         <p className="text-xs text-[#A3ADC0]/70 mt-1">
-          Supports multiple PNG, JPEG, WEBP, or GIF files. Uploads go to Telegram.
+          Supports multiple PNG, JPEG, WEBP, or GIF files, up to 20 MB each. Uploads go to Telegram.
         </p>
       </div>
 

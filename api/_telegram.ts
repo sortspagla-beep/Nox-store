@@ -7,7 +7,16 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 
 export const FIREBASE_PROJECT_ID = 'nox-2-a3244';
 export const ADMIN_EMAIL = 'sortspagla@gmail.com';
-export const MAX_IMAGE_BYTES = 3.5 * 1024 * 1024;
+// Telegram Bot API: sendDocument accepts up to 50 MB, but getFile (used by
+// the /api/photo proxy to serve the image back) only downloads up to 20 MB,
+// so 20 MB is the real end-to-end ceiling.
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+// Vercel serverless request bodies are capped at ~4.5 MB, so large images
+// arrive in chunks of at most 3 MB (see api/admin/upload-image.ts).
+export const MAX_CHUNK_BYTES = 3 * 1024 * 1024;
+// sendPhoto is limited to 10 MB and recompresses; above the old 3.5 MB
+// threshold we store the original bytes via sendDocument instead.
+export const SEND_PHOTO_MAX_BYTES = 3.5 * 1024 * 1024;
 export const PHOTO_FILE_ID_RE = /^[A-Za-z0-9_-]+$/;
 
 const SECURETOKEN_JWKS_URL =
@@ -134,6 +143,108 @@ export async function uploadPhotoToTelegram(
     throw new Error('TELEGRAM_UPLOAD_FAILED');
   }
   return largest.file_id;
+}
+
+
+/**
+ * Upload arbitrary bytes to the Telegram channel via sendDocument
+ * (50 MB limit, original bytes preserved) and return file/message ids.
+ */
+export async function uploadDocumentToTelegram(
+  buffer: Buffer,
+  filename: string,
+  mime: string,
+  caption: string
+): Promise<{ fileId: string; messageId: number | null }> {
+  const token = getTelegramBotToken();
+  const channelId = getTelegramChannelId();
+  if (!token || !channelId) throw new Error('TELEGRAM_NOT_CONFIGURED');
+
+  const form = new FormData();
+  form.append('chat_id', channelId);
+  form.append(
+    'document',
+    new Blob([new Uint8Array(buffer)], { type: mime }),
+    filename
+  );
+  form.append('caption', caption.slice(0, 1000));
+
+  const upstream = await fetch(`https://api.telegram.org/bot${token}/sendDocument`, {
+    method: 'POST',
+    body: form,
+    signal: AbortSignal.timeout(60000),
+  });
+  const payload = (await upstream.json().catch(() => null)) as {
+    ok?: boolean;
+    result?: { message_id?: number; document?: { file_id?: string } };
+  } | null;
+  const fileId = payload?.result?.document?.file_id;
+  if (!upstream.ok || !payload?.ok || !fileId || !PHOTO_FILE_ID_RE.test(fileId)) {
+    throw new Error('TELEGRAM_UPLOAD_FAILED');
+  }
+  return {
+    fileId,
+    messageId:
+      typeof payload.result?.message_id === 'number' ? payload.result.message_id : null,
+  };
+}
+
+/**
+ * Store a finished image in the channel and return its file_id.
+ * Small images keep the historical sendPhoto behaviour; larger ones use
+ * sendDocument so the original file (up to 20 MB) is preserved.
+ */
+export async function uploadImageToTelegram(
+  imageBuffer: Buffer,
+  format: { ext: string; mime: string },
+  name: string
+): Promise<string> {
+  const safeName = name.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 60) || 'nox_asset';
+  if (imageBuffer.length <= SEND_PHOTO_MAX_BYTES) {
+    return uploadPhotoToTelegram(imageBuffer, format, safeName);
+  }
+  const { fileId } = await uploadDocumentToTelegram(
+    imageBuffer,
+    `${safeName}.${format.ext}`,
+    format.mime,
+    `Nox Studio Store upload: ${safeName}`
+  );
+  return fileId;
+}
+
+/** Download a Telegram file by file_id, refusing anything over maxBytes. */
+export async function downloadTelegramFileById(
+  fileId: string,
+  maxBytes: number
+): Promise<Buffer> {
+  const filePath = await getTelegramFilePath(fileId);
+  if (!filePath) throw new Error('TELEGRAM_FILE_NOT_FOUND');
+  const upstream = await fetchTelegramFile(filePath);
+  if (!upstream || !upstream.ok || !upstream.body) {
+    await upstream?.body?.cancel().catch(() => {});
+    throw new Error('TELEGRAM_FILE_NOT_FOUND');
+  }
+  const declared = Number(upstream.headers.get('content-length') || 0);
+  if (declared > maxBytes) {
+    await upstream.body.cancel().catch(() => {});
+    throw new Error('TELEGRAM_FILE_TOO_LARGE');
+  }
+  const buffer = Buffer.from(await upstream.arrayBuffer());
+  if (buffer.length > maxBytes) throw new Error('TELEGRAM_FILE_TOO_LARGE');
+  return buffer;
+}
+
+/** Best-effort removal of a temporary chunk message from the channel. */
+export async function deleteTelegramMessage(messageId: number): Promise<void> {
+  const token = getTelegramBotToken();
+  const channelId = getTelegramChannelId();
+  if (!token || !channelId || !Number.isInteger(messageId)) return;
+  await fetch(`https://api.telegram.org/bot${token}/deleteMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: channelId, message_id: messageId }),
+    signal: AbortSignal.timeout(10000),
+  }).catch(() => {});
 }
 
 /**

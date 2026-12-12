@@ -717,10 +717,139 @@ export async function saveStoreSettings(
   }
 }
 
+// Images up to 20 MB: Telegram's Bot API can serve files back (getFile)
+// up to 20 MB, which is the end-to-end ceiling for /api/photo/<file_id>.
+// Vercel request bodies cap at ~4.5 MB, so files over 3 MB are uploaded
+// in 3 MB chunks that the server reassembles from Telegram storage.
+export const MAX_IMAGE_UPLOAD_BYTES = 20 * 1024 * 1024;
+const UPLOAD_CHUNK_BYTES = 3 * 1024 * 1024;
+
+interface UploadChunkRef {
+  fileId: string;
+  messageId: number | null;
+}
+
+function postUploadChunk(
+  chunk: Blob,
+  idToken: string,
+  onBytesSent: (sent: number) => void
+): Promise<UploadChunkRef> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/admin/upload-image');
+    xhr.setRequestHeader('Accept', 'application/json');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+    xhr.setRequestHeader('X-Upload-Mode', 'chunk');
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onBytesSent(event.loaded);
+    };
+    xhr.onload = () => {
+      let data: { fileId?: string; messageId?: number | null; error?: string } | null = null;
+      try {
+        data = JSON.parse(xhr.responseText) as {
+          fileId?: string;
+          messageId?: number | null;
+          error?: string;
+        };
+      } catch {
+        data = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && data?.fileId) {
+        resolve({ fileId: data.fileId, messageId: data.messageId ?? null });
+      } else {
+        reject(new Error(data?.error || `Image upload failed (${xhr.status}).`));
+      }
+    };
+    xhr.onerror = () =>
+      reject(new Error('Image upload server is unavailable. Please try again.'));
+    xhr.send(chunk);
+  });
+}
+
+async function uploadImageInChunks(
+  file: File,
+  getToken: () => Promise<string>,
+  onProgress?: (percent: number) => void
+): Promise<string> {
+  const totalChunks = Math.ceil(file.size / UPLOAD_CHUNK_BYTES);
+  const chunks: UploadChunkRef[] = [];
+  let uploadedBytes = 0;
+
+  for (let index = 0; index < totalChunks; index += 1) {
+    const start = index * UPLOAD_CHUNK_BYTES;
+    const chunk = file.slice(start, Math.min(start + UPLOAD_CHUNK_BYTES, file.size));
+    let lastError: Error | null = null;
+    let ref: UploadChunkRef | null = null;
+    // One retry per chunk with a fresh ID token.
+    for (let attempt = 0; attempt < 2 && !ref; attempt += 1) {
+      try {
+        ref = await postUploadChunk(chunk, await getToken(), (sent) => {
+          onProgress?.(
+            Math.min(90, Math.round(((uploadedBytes + sent) / file.size) * 90))
+          );
+        });
+      } catch (err) {
+        lastError = err as Error;
+      }
+    }
+    if (!ref) throw lastError || new Error('Image upload failed.');
+    chunks.push(ref);
+    uploadedBytes += chunk.size;
+    onProgress?.(Math.min(90, Math.round((uploadedBytes / file.size) * 90)));
+  }
+
+  onProgress?.(95);
+  let res: Response;
+  try {
+    res = await fetch('/api/admin/upload-image', {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${await getToken()}`,
+      },
+      body: JSON.stringify({
+        chunks,
+        name: file.name.replace(/\.[^.]+$/, ''),
+        totalSize: file.size,
+      }),
+    });
+  } catch {
+    throw new Error('Image upload server is unavailable. Please try again.');
+  }
+  const data = (await res.json().catch(() => null)) as {
+    url?: string;
+    error?: string;
+  } | null;
+  if (!res.ok || !data?.url) {
+    throw new Error(data?.error || `Image upload failed (${res.status}).`);
+  }
+  onProgress?.(100);
+  return data.url;
+}
+
 export async function uploadImageToBackend(
   file: File,
   onProgress?: (percent: number) => void
 ): Promise<string> {
+  if (file.size > MAX_IMAGE_UPLOAD_BYTES) {
+    throw new Error('Image size exceeds the 20 MB limit.');
+  }
+
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Please sign in as admin before uploading images.');
+  }
+  const getToken = () => currentUser.getIdToken();
+
+  // Large files go through the chunked path; small files keep the
+  // original single-request base64 upload.
+  if (file.size > UPLOAD_CHUNK_BYTES) {
+    onProgress?.(5);
+    return uploadImageInChunks(file, getToken, onProgress);
+  }
+
   onProgress?.(15);
   const base64 = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -735,11 +864,7 @@ export async function uploadImageToBackend(
     reader.readAsDataURL(file);
   });
 
-  const currentUser = auth.currentUser;
-  if (!currentUser) {
-    throw new Error('Please sign in as admin before uploading images.');
-  }
-  const idToken = await currentUser.getIdToken();
+  const idToken = await getToken();
 
   onProgress?.(45);
   let res: Response;
