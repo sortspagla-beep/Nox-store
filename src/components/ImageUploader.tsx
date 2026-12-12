@@ -1,64 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Upload, X, RefreshCw, CheckCircle2, AlertCircle, Image as ImageIcon } from 'lucide-react';
-import { MAX_IMAGE_UPLOAD_BYTES, uploadImageToBackend } from '../lib/api';
+import { uploadImageToBackend } from '../lib/api';
+import { IMAGE_ACCEPT, isImageFile, prepareImageFile } from '../lib/imageFormats';
 import { getSafeDisplayImageUrl } from '../lib/urlSafety';
-
-async function prepareImageFile(file: File): Promise<File> {
-  const supported = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
-  if (file.type === 'image/gif') return file;
-  if (supported.includes(file.type) && file.size <= MAX_IMAGE_UPLOAD_BYTES) {
-    return file;
-  }
-
-  return new Promise<File>((resolve) => {
-    const objectUrl = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const maxDim = 2048;
-        let { width, height } = img;
-        if (width > maxDim || height > maxDim) {
-          const ratio = Math.min(maxDim / width, maxDim / height);
-          width = Math.max(1, Math.round(width * ratio));
-          height = Math.max(1, Math.round(height * ratio));
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          URL.revokeObjectURL(objectUrl);
-          resolve(file);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        const targetMime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
-        canvas.toBlob(
-          (blob) => {
-            URL.revokeObjectURL(objectUrl);
-            if (!blob) {
-              resolve(file);
-              return;
-            }
-            const ext = targetMime === 'image/png' ? 'png' : 'jpg';
-            const cleanName = file.name.replace(/\.[^.]+$/, '') || 'image';
-            resolve(new File([blob], `${cleanName}.${ext}`, { type: targetMime }));
-          },
-          targetMime,
-          0.9
-        );
-      } catch {
-        URL.revokeObjectURL(objectUrl);
-        resolve(file);
-      }
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(objectUrl);
-      resolve(file);
-    };
-    img.src = objectUrl;
-  });
-}
 
 interface SingleImageUploaderProps {
   label: string;
@@ -89,9 +33,9 @@ export function SingleImageUploader({
 
   async function processFile(file: File | undefined) {
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
+    if (!isImageFile(file)) {
       setUploadState('error');
-      setErrorMsg('Please choose an image file (PNG, JPG, WEBP, or GIF).');
+      setErrorMsg('Please choose an image file. All image formats are supported, max 20 MB.');
       return;
     }
 
@@ -168,7 +112,7 @@ export function SingleImageUploader({
             <input
               ref={inputRef}
               type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif"
+              accept={IMAGE_ACCEPT}
               onChange={handleFileSelect}
               className="hidden"
             />
@@ -204,7 +148,7 @@ export function SingleImageUploader({
           </div>
 
           <p className="text-xs text-[#A3ADC0]/70">
-            Drag and drop an image file here, or choose a file from your device. Max 20 MB. Uploads go to Telegram.
+            Drag and drop an image file here, or choose a file from your device. All image formats supported, max 20 MB. Uploads go to Telegram.
           </p>
 
           {uploading && (
@@ -271,7 +215,7 @@ export function MultiScreenshotUploader({
     try {
       for (let i = 0; i < files.length; i += 1) {
         const file = files[i];
-        if (!file.type.startsWith('image/')) continue;
+        if (!isImageFile(file)) continue;
         const prepared = await prepareImageFile(file);
         const url = await uploadImageToBackend(prepared, (percent) =>
           setProgress(Math.round(((i + percent / 100) / files.length) * 100))
@@ -287,7 +231,7 @@ export function MultiScreenshotUploader({
       } else {
         setStatusMsg({
           type: 'error',
-          text: 'No valid image files selected (PNG, JPG, WEBP, or GIF).',
+          text: 'No valid image files selected. All image formats are supported, max 20 MB each.',
         });
       }
     } catch (err) {
@@ -319,6 +263,14 @@ export function MultiScreenshotUploader({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file || replaceIndex === null) return;
+    if (!isImageFile(file)) {
+      setStatusMsg({
+        type: 'error',
+        text: 'Please choose an image file. All image formats are supported, max 20 MB.',
+      });
+      setReplaceIndex(null);
+      return;
+    }
 
     setUploading(true);
     setStatusMsg(null);
@@ -348,14 +300,14 @@ export function MultiScreenshotUploader({
             ref={inputRef}
             type="file"
             multiple
-            accept="image/png,image/jpeg,image/webp,image/gif"
+            accept={IMAGE_ACCEPT}
             onChange={handleFiles}
             className="hidden"
           />
           <input
             ref={replaceInputRef}
             type="file"
-            accept="image/png,image/jpeg,image/webp,image/gif"
+            accept={IMAGE_ACCEPT}
             onChange={handleReplaceFile}
             className="hidden"
           />
@@ -399,7 +351,7 @@ export function MultiScreenshotUploader({
           Drop screenshot files here or click to browse from your device
         </p>
         <p className="text-xs text-[#A3ADC0]/70 mt-1">
-          Supports multiple PNG, JPEG, WEBP, or GIF files, up to 20 MB each. Uploads go to Telegram.
+          Supports all image formats (PNG, JPG, WEBP, GIF, BMP, SVG, AVIF, HEIC, TIFF, ICO and more), up to 20 MB each. Uploads go to Telegram.
         </p>
       </div>
 

@@ -42,10 +42,18 @@ export function sendJson(
   res.end(JSON.stringify(body));
 }
 
-export function detectImageFormat(
-  buf: Buffer
-): { ext: string; mime: string } | null {
-  if (!buf || buf.length < 12) return null;
+export interface DetectedImageFormat {
+  ext: string;
+  mime: string;
+  // True when Telegram sendPhoto can store it; everything else must go
+  // through sendDocument so the original bytes survive.
+  photoSafe: boolean;
+}
+
+export function detectImageFormat(buf: Buffer): DetectedImageFormat | null {
+  if (!buf || buf.length < 4) return null;
+  const ascii = (start: number, length: number) =>
+    buf.subarray(start, start + length).toString('latin1');
   if (
     buf[0] === 0x89 &&
     buf[1] === 0x50 &&
@@ -56,10 +64,10 @@ export function detectImageFormat(
     buf[6] === 0x1a &&
     buf[7] === 0x0a
   ) {
-    return { ext: 'png', mime: 'image/png' };
+    return { ext: 'png', mime: 'image/png', photoSafe: true };
   }
   if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return { ext: 'jpg', mime: 'image/jpeg' };
+    return { ext: 'jpg', mime: 'image/jpeg', photoSafe: true };
   }
   if (
     buf[0] === 0x47 &&
@@ -69,9 +77,10 @@ export function detectImageFormat(
     (buf[4] === 0x37 || buf[4] === 0x39) &&
     buf[5] === 0x61
   ) {
-    return { ext: 'gif', mime: 'image/gif' };
+    return { ext: 'gif', mime: 'image/gif', photoSafe: true };
   }
   if (
+    buf.length >= 12 &&
     buf[0] === 0x52 &&
     buf[1] === 0x49 &&
     buf[2] === 0x46 &&
@@ -81,7 +90,59 @@ export function detectImageFormat(
     buf[10] === 0x42 &&
     buf[11] === 0x50
   ) {
-    return { ext: 'webp', mime: 'image/webp' };
+    return { ext: 'webp', mime: 'image/webp', photoSafe: true };
+  }
+  // BMP / DIB
+  if (buf[0] === 0x42 && buf[1] === 0x4d) {
+    return { ext: 'bmp', mime: 'image/bmp', photoSafe: false };
+  }
+  // TIFF (little- and big-endian, incl. BigTIFF)
+  if (
+    (buf[0] === 0x49 && buf[1] === 0x49 && (buf[2] === 0x2a || buf[2] === 0x2b) && buf[3] === 0x00) ||
+    (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && (buf[3] === 0x2a || buf[3] === 0x2b))
+  ) {
+    return { ext: 'tiff', mime: 'image/tiff', photoSafe: false };
+  }
+  // ICO / CUR
+  if (buf[0] === 0x00 && buf[1] === 0x00 && (buf[2] === 0x01 || buf[2] === 0x02) && buf[3] === 0x00) {
+    return buf[2] === 0x01
+      ? { ext: 'ico', mime: 'image/x-icon', photoSafe: false }
+      : { ext: 'cur', mime: 'image/x-icon', photoSafe: false };
+  }
+  // ISO-BMFF family: AVIF, HEIC/HEIF, JPEG XL (ftyp box brands)
+  if (buf.length >= 12 && ascii(4, 4) === 'ftyp') {
+    const brand = ascii(8, 4);
+    if (brand === 'avif' || brand === 'avis') {
+      return { ext: 'avif', mime: 'image/avif', photoSafe: false };
+    }
+    if (
+      ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'mif2', 'msf1', 'miaf'].includes(brand)
+    ) {
+      return { ext: 'heic', mime: 'image/heic', photoSafe: false };
+    }
+    if (brand === 'jxl ') {
+      return { ext: 'jxl', mime: 'image/jxl', photoSafe: false };
+    }
+  }
+  // JPEG XL codestream
+  if (buf[0] === 0xff && buf[1] === 0x0a) {
+    return { ext: 'jxl', mime: 'image/jxl', photoSafe: false };
+  }
+  // SVG (XML text; may start with BOM / xml declaration / comment / doctype)
+  {
+    const head = buf
+      .subarray(0, Math.min(buf.length, 4096))
+      .toString('utf8')
+      .replace(/^\uFEFF/, '')
+      .trimStart()
+      .toLowerCase();
+    if (
+      head.startsWith('<svg') ||
+      ((head.startsWith('<?xml') || head.startsWith('<!--') || head.startsWith('<!doctype')) &&
+        head.includes('<svg'))
+    ) {
+      return { ext: 'svg', mime: 'image/svg+xml', photoSafe: false };
+    }
   }
   return null;
 }
@@ -196,11 +257,11 @@ export async function uploadDocumentToTelegram(
  */
 export async function uploadImageToTelegram(
   imageBuffer: Buffer,
-  format: { ext: string; mime: string },
+  format: { ext: string; mime: string; photoSafe?: boolean },
   name: string
 ): Promise<string> {
   const safeName = name.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 60) || 'nox_asset';
-  if (imageBuffer.length <= SEND_PHOTO_MAX_BYTES) {
+  if (format.photoSafe !== false && imageBuffer.length <= SEND_PHOTO_MAX_BYTES) {
     return uploadPhotoToTelegram(imageBuffer, format, safeName);
   }
   const { fileId } = await uploadDocumentToTelegram(

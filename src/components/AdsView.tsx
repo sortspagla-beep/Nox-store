@@ -28,6 +28,7 @@ import {
   uploadImageToBackend,
 } from '../lib/api';
 import { getSafeDisplayImageUrl, getSafeHttpUrl } from '../lib/urlSafety';
+import { IMAGE_ACCEPT, isImageFile, prepareImageFile } from '../lib/imageFormats';
 import type { AdType, StoreAd } from '../types';
 import { ConfirmModal } from './ConfirmModal';
 
@@ -193,8 +194,11 @@ export function AdsView({ onNotify }: AdsViewProps) {
 
   async function processImageFile(file: File | undefined) {
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setUploadStatus({ type: 'error', text: 'Please select a PNG, JPG, WEBP, or GIF image.' });
+    if (!isImageFile(file)) {
+      setUploadStatus({
+        type: 'error',
+        text: 'Please select an image file. All image formats are supported, max 20 MB.',
+      });
       return;
     }
 
@@ -204,7 +208,7 @@ export function AdsView({ onNotify }: AdsViewProps) {
 
     try {
       try {
-        const uploadedUrl = await uploadImageToBackend(file);
+        const uploadedUrl = await uploadImageToBackend(await prepareImageFile(file));
         setImageUrl(uploadedUrl);
         setPreviewImgError(false);
         setUploadStatus({ type: 'success', text: 'Uploaded image and attached.' });
@@ -267,7 +271,7 @@ export function AdsView({ onNotify }: AdsViewProps) {
       !/^\/api\/photo\/[A-Za-z0-9_-]+$/.test(cleanImage) &&
       !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleanImage)
     ) {
-      setFormError('Please upload a valid image file (PNG, JPG, WEBP, or GIF).');
+      setFormError('Please upload a valid image file. All image formats are supported, max 20 MB.');
       return;
     }
     if ((adType === 'text' || adType === 'both') && !cleanText) {
@@ -460,7 +464,7 @@ export function AdsView({ onNotify }: AdsViewProps) {
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    accept={IMAGE_ACCEPT}
                     onChange={handleFileSelect}
                     className="hidden"
                   />

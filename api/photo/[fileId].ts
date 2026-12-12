@@ -15,10 +15,23 @@ import {
 
 const MIME_BY_EXT: Record<string, string> = {
   png: 'image/png',
+  apng: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
+  jfif: 'image/jpeg',
   webp: 'image/webp',
   gif: 'image/gif',
+  bmp: 'image/bmp',
+  dib: 'image/bmp',
+  svg: 'image/svg+xml',
+  avif: 'image/avif',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  tif: 'image/tiff',
+  tiff: 'image/tiff',
+  ico: 'image/x-icon',
+  cur: 'image/x-icon',
+  jxl: 'image/jxl',
 };
 
 function getFileId(req: IncomingMessage): string {
@@ -80,6 +93,10 @@ export default async function handler(
     res.statusCode = 200;
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (contentType === 'image/svg+xml') {
+      // An SVG opened directly must not run scripts on this origin.
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    }
     // Telegram file_ids are immutable, so the bytes can be cached forever.
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     const contentLength = upstream.headers.get('content-length');

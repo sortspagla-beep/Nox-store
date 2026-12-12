@@ -44,7 +44,13 @@ export const config = { maxDuration: 60 };
 // Legacy base64 mode: ~3.5 MB image -> ~4.7 MB base64 + JSON overhead.
 const MAX_JSON_BODY_BYTES = 5.5 * 1024 * 1024;
 const MAX_CHUNKS = Math.ceil(MAX_IMAGE_BYTES / MAX_CHUNK_BYTES) + 1;
-const ALLOWED_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const ALLOWED_MIMES = [
+  'image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp',
+  'image/svg+xml', 'image/avif', 'image/heic', 'image/heif', 'image/tiff',
+  'image/x-icon', 'image/vnd.microsoft.icon', 'image/jxl', 'image/apng',
+];
+const FORMAT_ERROR =
+  'Unsupported or corrupted image file. All image formats are supported (PNG, JPG, WEBP, GIF, BMP, SVG, AVIF, HEIC, TIFF, ICO and more), max 20 MB.';
 const LIMIT_ERROR = 'Image size exceeds the 20 MB limit.';
 
 function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
@@ -77,7 +83,7 @@ async function storeFinishedImage(
   name: string
 ): Promise<void> {
   if (imageBuffer.length === 0) {
-    sendJson(res, 400, { error: 'Invalid image payload. Allowed formats: PNG, JPEG, WEBP, GIF.' });
+    sendJson(res, 400, { error: FORMAT_ERROR });
     return;
   }
   if (imageBuffer.length > MAX_IMAGE_BYTES) {
@@ -86,9 +92,7 @@ async function storeFinishedImage(
   }
   const format = detectImageFormat(imageBuffer);
   if (!format || !ALLOWED_MIMES.includes(format.mime)) {
-    sendJson(res, 400, {
-      error: 'Unsupported or corrupted image file. Use PNG, JPEG, WEBP, or GIF.',
-    });
+    sendJson(res, 400, { error: FORMAT_ERROR });
     return;
   }
   try {
@@ -214,17 +218,13 @@ async function handleLegacyBase64(
 
   const dataUrlMatch = rawImage.match(/^data:([^;]+);base64,/i);
   if (dataUrlMatch && !ALLOWED_MIMES.includes(dataUrlMatch[1].trim().toLowerCase())) {
-    sendJson(res, 400, {
-      error: 'Invalid image payload. Allowed formats: PNG, JPEG, WEBP, GIF.',
-    });
+    sendJson(res, 400, { error: FORMAT_ERROR });
     return;
   }
 
   const base64Clean = rawImage.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
   if (!base64Clean || !/^[A-Za-z0-9+/=]+$/.test(base64Clean)) {
-    sendJson(res, 400, {
-      error: 'Invalid image payload. Allowed formats: PNG, JPEG, WEBP, GIF.',
-    });
+    sendJson(res, 400, { error: FORMAT_ERROR });
     return;
   }
 
