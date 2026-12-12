@@ -341,7 +341,7 @@ export function StoreAppDetailPage({
                 <Download className="w-4 h-4 shrink-0" />
                 <span>{ctaLabel || 'Download'}</span>
               </button>
-            ) : latestClassified.kind === 'store' || latestClassified.kind === 'direct' ? (
+            ) : latestClassified.kind === 'store' ? (
               <a
                 href={latestClassified.url}
                 target="_blank"
@@ -530,7 +530,7 @@ export function StoreAppDetailPage({
                         <Download className="w-3.5 h-3.5" />
                         <span>Download</span>
                       </button>
-                    ) : verClassified.kind === 'store' || verClassified.kind === 'direct' ? (
+                    ) : verClassified.kind === 'store' ? (
                       <a
                         href={verClassified.url}
                         target="_blank"
