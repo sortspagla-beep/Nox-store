@@ -17,11 +17,7 @@ export function getSafeHttpUrl(raw: string | null | undefined): string | null {
 }
 
 export function normalizeDisplayImageUrl(raw: string | null | undefined): string {
-  const trimmed = (raw || '').trim();
-  if (trimmed.startsWith('http://i.ibb.co/')) {
-    return `https://${trimmed.slice('http://'.length)}`;
-  }
-  return trimmed;
+  return (raw || '').trim();
 }
 
 export function getSafeDisplayImageUrl(
@@ -30,6 +26,10 @@ export function getSafeDisplayImageUrl(
 ): string | null {
   const trimmed = normalizeDisplayImageUrl(raw);
   if (!trimmed) return null;
+  // Images uploaded to Telegram are served same-origin via /api/photo/<file_id>.
+  if (/^\/api\/photo\/[A-Za-z0-9_-]+$/.test(trimmed)) {
+    return trimmed;
+  }
   if (/^\/(uploads|assets)\/[A-Za-z0-9._/-]+$/i.test(trimmed) && !trimmed.includes('..')) {
     return trimmed;
   }

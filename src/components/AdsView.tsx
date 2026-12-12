@@ -96,7 +96,7 @@ async function compressImageToDataUrl(file: File): Promise<string> {
           }
         }
         URL.revokeObjectURL(objectUrl);
-        reject(new Error('Image is too large even after compression. Try a smaller image or paste an image URL.'));
+        reject(new Error('Image is too large even after compression. Try a smaller image file.'));
       } catch {
         URL.revokeObjectURL(objectUrl);
         reject(new Error('Unable to process image file.'));
@@ -210,7 +210,7 @@ export function AdsView({ onNotify }: AdsViewProps) {
         setUploadStatus({ type: 'success', text: 'Uploaded image and attached.' });
         return;
       } catch {
-        // Fallback to clean client-side compression & conversion when ImgBB is unconfigured
+        // Fallback to clean client-side compression & conversion when Telegram upload is unavailable
       }
 
       const compressedDataUrl = await compressImageToDataUrl(file);
@@ -258,15 +258,16 @@ export function AdsView({ onNotify }: AdsViewProps) {
     const cleanTarget = targetUrl.trim();
 
     if ((adType === 'image' || adType === 'both') && !cleanImage) {
-      setFormError('Please upload an image file or paste an Image URL.');
+      setFormError('Please upload an image file.');
       return;
     }
     if (
       cleanImage &&
       !isValidHttpUrl(cleanImage) &&
+      !/^\/api\/photo\/[A-Za-z0-9_-]+$/.test(cleanImage) &&
       !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleanImage)
     ) {
-      setFormError('Image URL must start with https:// or http:// (or upload a valid image file).');
+      setFormError('Please upload a valid image file (PNG, JPG, WEBP, or GIF).');
       return;
     }
     if ((adType === 'text' || adType === 'both') && !cleanText) {

@@ -69,6 +69,9 @@ function getSafeHttpUrl(raw) {
 function getSafeImageUrl(raw) {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return null;
+  if (/^\/api\/photo\/[A-Za-z0-9_-]+$/.test(trimmed)) {
+    return trimmed;
+  }
   if (/^\/(uploads|assets)\/[A-Za-z0-9._/-]+$/i.test(trimmed) && !trimmed.includes('..')) {
     return trimmed;
   }
@@ -828,12 +831,12 @@ function wireEvents() {
     e.target.value = '';
     if (!file) return;
     el('icon-upload-progress').classList.remove('hidden');
-    el('icon-upload-status').textContent = 'Uploading to ImgBB...';
+    el('icon-upload-status').textContent = 'Uploading to Telegram...';
     try {
       const url = await api.uploadImage(file);
       el('app-icon-url').value = url;
       renderIconPreview(url);
-      el('icon-upload-status').textContent = 'Uploaded to ImgBB.';
+      el('icon-upload-status').textContent = 'Uploaded to Telegram.';
     } catch (err) {
       el('icon-upload-status').textContent = err.message;
     } finally {

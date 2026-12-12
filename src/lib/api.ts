@@ -735,52 +735,46 @@ export async function uploadImageToBackend(
     reader.readAsDataURL(file);
   });
 
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Please sign in as admin before uploading images.');
+  }
+  const idToken = await currentUser.getIdToken();
+
   onProgress?.(45);
+  let res: Response;
   try {
-    const res = await apiFetch<{ url: string }>('/api/admin/upload-image', {
+    res = await fetch('/api/admin/upload-image', {
       method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
       body: JSON.stringify({
         imageBase64: base64,
         name: file.name.replace(/\.[^.]+$/, ''),
       }),
     });
-    onProgress?.(100);
-    return res.url;
-  } catch (err) {
-    if (isApiBackendUnavailableError(err)) {
-      throw new Error(
-        'Image upload server is unavailable on static hosting. Paste a direct image URL (https://...) instead.'
-      );
-    }
-    throw err;
+  } catch {
+    throw new Error('Image upload server is unavailable. Please try again.');
   }
+
+  const data = (await res.json().catch(() => null)) as {
+    url?: string;
+    error?: string;
+  } | null;
+  if (!res.ok || !data?.url) {
+    throw new Error(data?.error || `Image upload failed (${res.status}).`);
+  }
+  onProgress?.(100);
+  return data.url;
 }
 
 export async function resolveImageUrl(rawUrl: string): Promise<string> {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return trimmed;
-  if (trimmed.startsWith('http://i.ibb.co/')) {
-    return `https://${trimmed.slice('http://'.length)}`;
-  }
-  try {
-    const parsed = new URL(trimmed);
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host !== 'ibb.co' &&
-      host !== 'www.ibb.co' &&
-      host !== 'ibb.co.com' &&
-      host !== 'www.ibb.co.com'
-    ) {
-      return trimmed;
-    }
-    const res = await apiFetch<{ url?: string }>('/api/admin/resolve-image-url', {
-      method: 'POST',
-      body: JSON.stringify({ url: trimmed }),
-    });
-    return res?.url || trimmed;
-  } catch {
-    return trimmed;
-  }
+  // Uploaded images are stored on Telegram and referenced by same-origin
+  // /api/photo/<file_id> URLs, so there is nothing to resolve anymore.
+  return rawUrl.trim();
 }
 
 export type AdPayload = Omit<StoreAd, 'id' | 'createdAt' | 'updatedAt'>;

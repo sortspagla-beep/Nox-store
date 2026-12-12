@@ -1,0 +1,254 @@
+import { createPublicKey, verify as cryptoVerify } from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+
+// Shared helpers for the Telegram-backed image upload / photo proxy routes.
+// The bot token is read from server-side env only and is never returned to
+// clients, embedded in URLs we hand out, or logged.
+
+export const FIREBASE_PROJECT_ID = 'nox-2-a3244';
+export const ADMIN_EMAIL = 'sortspagla@gmail.com';
+export const MAX_IMAGE_BYTES = 3.5 * 1024 * 1024;
+export const PHOTO_FILE_ID_RE = /^[A-Za-z0-9_-]+$/;
+
+const SECURETOKEN_JWKS_URL =
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+
+export function getTelegramBotToken(): string {
+  return (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+}
+
+export function getTelegramChannelId(): string {
+  return (process.env.TELEGRAM_CHANNEL_ID || '').trim();
+}
+
+export function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: Record<string, unknown>
+): void {
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.end(JSON.stringify(body));
+}
+
+export function detectImageFormat(
+  buf: Buffer
+): { ext: string; mime: string } | null {
+  if (!buf || buf.length < 12) return null;
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { ext: 'png', mime: 'image/png' };
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: 'jpg', mime: 'image/jpeg' };
+  }
+  if (
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return { ext: 'gif', mime: 'image/gif' };
+  }
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return { ext: 'webp', mime: 'image/webp' };
+  }
+  return null;
+}
+
+interface TelegramPhotoSize {
+  file_id?: string;
+  file_size?: number;
+  width?: number;
+  height?: number;
+}
+
+/**
+ * Upload image bytes to the configured Telegram channel via sendPhoto and
+ * return the file_id of the largest stored photo size.
+ */
+export async function uploadPhotoToTelegram(
+  imageBuffer: Buffer,
+  format: { ext: string; mime: string },
+  name: string
+): Promise<string> {
+  const token = getTelegramBotToken();
+  const channelId = getTelegramChannelId();
+  if (!token || !channelId) {
+    throw new Error('TELEGRAM_NOT_CONFIGURED');
+  }
+
+  const safeName = name.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 60) || 'nox_asset';
+  const form = new FormData();
+  form.append('chat_id', channelId);
+  form.append(
+    'photo',
+    new Blob([new Uint8Array(imageBuffer)], { type: format.mime }),
+    `${safeName}.${format.ext}`
+  );
+  form.append('caption', `Nox Studio Store upload: ${safeName}`);
+
+  const upstream = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+    method: 'POST',
+    body: form,
+    signal: AbortSignal.timeout(25000),
+  });
+  const payload = (await upstream.json().catch(() => null)) as {
+    ok?: boolean;
+    description?: string;
+    result?: { photo?: TelegramPhotoSize[] };
+  } | null;
+
+  const photos = Array.isArray(payload?.result?.photo) ? payload.result.photo : [];
+  const largest = photos.reduce<TelegramPhotoSize | null>((best, photo) => {
+    if (!photo?.file_id) return best;
+    if (!best) return photo;
+    return (photo.file_size || 0) >= (best.file_size || 0) ? photo : best;
+  }, null);
+
+  if (!upstream.ok || !payload?.ok || !largest?.file_id) {
+    throw new Error('TELEGRAM_UPLOAD_FAILED');
+  }
+  if (!PHOTO_FILE_ID_RE.test(largest.file_id)) {
+    throw new Error('TELEGRAM_UPLOAD_FAILED');
+  }
+  return largest.file_id;
+}
+
+/**
+ * Resolve a Telegram file_id to a downloadable file_path via getFile.
+ * The returned path is only ever used server-side.
+ */
+export async function getTelegramFilePath(fileId: string): Promise<string | null> {
+  const token = getTelegramBotToken();
+  if (!token) return null;
+  const upstream = await fetch(
+    `https://api.telegram.org/bot${token}/getFile?file_id=${encodeURIComponent(fileId)}`,
+    { signal: AbortSignal.timeout(15000) }
+  );
+  const payload = (await upstream.json().catch(() => null)) as {
+    ok?: boolean;
+    result?: { file_path?: string };
+  } | null;
+  if (!upstream.ok || !payload?.ok || !payload.result?.file_path) return null;
+  return payload.result.file_path;
+}
+
+export async function fetchTelegramFile(filePath: string): Promise<Response | null> {
+  const token = getTelegramBotToken();
+  if (!token) return null;
+  // file_path comes from Telegram's getFile response; keep it inside the
+  // file download namespace and never expose this URL to clients.
+  const safePath = filePath.replace(/^\/+/, '');
+  if (!safePath || safePath.includes('..')) return null;
+  return fetch(`https://api.telegram.org/file/bot${token}/${safePath}`, {
+    signal: AbortSignal.timeout(25000),
+  });
+}
+
+// ---- Firebase ID token verification (RS256 against Google JWKS) ----
+
+interface Jwk {
+  kid?: string;
+  kty?: string;
+  alg?: string;
+  use?: string;
+  n?: string;
+  e?: string;
+}
+
+let jwksCache: { keys: Jwk[]; expiresAt: number } | null = null;
+
+async function fetchSecureTokenJwks(): Promise<Jwk[]> {
+  if (jwksCache && Date.now() < jwksCache.expiresAt) {
+    return jwksCache.keys;
+  }
+  const res = await fetch(SECURETOKEN_JWKS_URL, {
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error('JWKS_FETCH_FAILED');
+  const data = (await res.json()) as { keys?: Jwk[] };
+  const keys = Array.isArray(data.keys) ? data.keys : [];
+  let maxAgeSeconds = 3600;
+  const cacheControl = res.headers.get('cache-control') || '';
+  const match = cacheControl.match(/max-age=(\d+)/);
+  if (match) maxAgeSeconds = Math.min(86400, Math.max(60, Number(match[1])));
+  jwksCache = { keys, expiresAt: Date.now() + maxAgeSeconds * 1000 };
+  return keys;
+}
+
+function base64UrlToJson(part: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verify a Firebase ID token for this project and require the admin email.
+ * Returns true only for a valid, unexpired token belonging to the admin.
+ */
+export async function verifyAdminIdToken(idToken: string): Promise<boolean> {
+  try {
+    const parts = idToken.split('.');
+    if (parts.length !== 3) return false;
+    const [encodedHeader, encodedPayload, encodedSignature] = parts;
+    const header = base64UrlToJson(encodedHeader);
+    const payload = base64UrlToJson(encodedPayload);
+    if (!header || !payload) return false;
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string') return false;
+
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) return false;
+    if (payload.aud !== FIREBASE_PROJECT_ID) return false;
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSeconds) return false;
+    if (typeof payload.iat !== 'number' || payload.iat > nowSeconds + 300) return false;
+    if (typeof payload.sub !== 'string' || !payload.sub) return false;
+    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    if (email !== ADMIN_EMAIL || payload.email_verified !== true) return false;
+
+    const keys = await fetchSecureTokenJwks();
+    const jwk = keys.find((key) => key.kid === header.kid && key.kty === 'RSA');
+    if (!jwk || !jwk.n || !jwk.e) return false;
+
+    const publicKey = createPublicKey({
+      key: { kty: 'RSA', n: jwk.n, e: jwk.e },
+      format: 'jwk',
+    });
+    const signingInput = Buffer.from(`${encodedHeader}.${encodedPayload}`, 'utf8');
+    const signature = Buffer.from(encodedSignature, 'base64url');
+    return cryptoVerify('RSA-SHA256', signingInput, publicKey, signature);
+  } catch {
+    return false;
+  }
+}
+
+export function getBearerToken(req: IncomingMessage): string {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : '';
+}

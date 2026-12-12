@@ -9,7 +9,7 @@ Private administrator website for managing **Nox Studio Store** on shared Fireba
 - **Privileged Firestore Access**: `functions/index.js` initializes `firebase-admin` via `initializeApp()` using the Cloud Functions runtime's **Application Default Credentials** (no service account JSON key file in code or frontend).
 - **Firestore Security Rules**: `firestore.rules` permits public reads only for `apps` where `status == "published"`, `categories`, and `storeSettings/public`, while denying all direct client writes (`allow write: if false;`).
 - **Session & CSRF Protection**: Every mutation (`POST`, `PUT`, `PATCH`, `DELETE`) requires an `HttpOnly; Secure` `__session` cookie, session-bound `X-CSRF-Token`, `X-Requested-With: XMLHttpRequest`, same-origin `Origin` / `Referer` verification, and Firestore-backed rate limiting.
-- **Image Uploads**: `/api/admin/upload-image` validates image magic bytes (max 8 MB) and uploads server-side using `IMGBB_API_KEY` from Firebase Secret Manager.
+- **Image Uploads**: `/api/admin/upload-image` validates image magic bytes (max 3.5 MB) and uploads server-side to a Telegram channel using `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHANNEL_ID` from Firebase Secret Manager. Images are served same-origin via `/api/photo/<file_id>`. On Vercel, set the same two env vars in the project settings.
 
 ---
 
@@ -18,7 +18,7 @@ Private administrator website for managing **Nox Studio Store** on shared Fireba
 Cloud Functions v2 (`api` in `us-central1`) executes under the project's runtime service account (`<PROJECT_NUMBER>-compute@developer.gserviceaccount.com` or a dedicated Cloud Functions service account on project `nox-2-a3244`). Ensure that service account has:
 
 1. **Cloud Datastore User** (`roles/datastore.user`) on `nox-2-a3244` — permits Admin SDK reads/writes to Firestore `(default)`.
-2. **Secret Manager Secret Accessor** (`roles/secretmanager.secretAccessor`) on `IMGBB_API_KEY` — granted automatically when deploying via `firebase functions:secrets:set IMGBB_API_KEY`.
+2. **Secret Manager Secret Accessor** (`roles/secretmanager.secretAccessor`) on `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHANNEL_ID` — granted automatically when deploying via `firebase functions:secrets:set`.
 3. **Cloud Functions Invoker** (`roles/run.invoker` / `roles/cloudfunctions.invoker`) — granted automatically by `firebase deploy` so Firebase Hosting rewrites can invoke `api`.
 
 ---
@@ -34,8 +34,9 @@ firebase use nox-2-a3244
 npm install
 npm --prefix functions install
 
-# 3. Store ImgBB API key in Firebase Secret Manager
-firebase functions:secrets:set IMGBB_API_KEY
+# 3. Store Telegram bot token + channel id in Firebase Secret Manager
+firebase functions:secrets:set TELEGRAM_BOT_TOKEN
+firebase functions:secrets:set TELEGRAM_CHANNEL_ID
 
 # 4. Create & link Hosting site target (first-time setup)
 firebase hosting:sites:create nox-control --project nox-2-a3244
@@ -61,7 +62,7 @@ curl -sS -b /tmp/nox-cookies.txt -X POST https://nox-control.web.app/api/admin/a
   -d '{
     "name": "Nox Study Circle",
     "slug": "nox-study-circle",
-    "iconUrl": "https://i.ibb.co/example/icon.png",
+    "iconUrl": "/api/photo/EXAMPLE_FILE_ID",
     "shortDescription": "Collaborative study workspace utility.",
     "fullDescription": "Detailed overview for Nox Study Circle.",
     "category": "Utilities",

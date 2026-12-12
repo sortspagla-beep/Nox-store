@@ -352,6 +352,9 @@ function isValidHttpUrl(raw: string): boolean {
 function isValidImageUrl(raw: string): boolean {
   if (!raw || typeof raw !== 'string') return false;
   const trimmed = raw.trim();
+  if (/^\/api\/photo\/[A-Za-z0-9_-]+$/.test(trimmed)) {
+    return true;
+  }
   if (/^\/uploads\/[a-f0-9-]+\.(png|jpg|webp|gif)$/i.test(trimmed)) {
     return true;
   }
@@ -365,90 +368,13 @@ function isValidAdImageSource(raw: string): boolean {
   if (/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
     return true;
   }
-  return isValidHttpUrl(trimmed);
+  return isValidImageUrl(trimmed);
 }
 
-function normalizeImageHttpProtocol(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('http://i.ibb.co/')) {
-    return `https://${trimmed.slice('http://'.length)}`;
-  }
-  return trimmed;
-}
-
-function isImgbbViewerHost(hostname: string): boolean {
-  const host = hostname.toLowerCase();
-  return (
-    host === 'ibb.co' ||
-    host === 'www.ibb.co' ||
-    host === 'ibb.co.com' ||
-    host === 'www.ibb.co.com'
-  );
-}
-
-async function resolveImgbbDirectUrl(raw: string): Promise<string> {
-  const trimmed = normalizeImageHttpProtocol(raw);
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return trimmed;
-  }
-
-  if (!isImgbbViewerHost(parsed.hostname) || !parsed.pathname || parsed.pathname === '/') {
-    return trimmed;
-  }
-
-  try {
-    let currentUrl = parsed.toString();
-    let html = '';
-
-    for (let hop = 0; hop < 3; hop += 1) {
-      const safeUrl = await assertSafePublicHttpUrl(currentUrl);
-      if (!isImgbbViewerHost(safeUrl.hostname)) {
-        return trimmed;
-      }
-      const resp = await fetch(safeUrl.toString(), {
-        redirect: 'manual',
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; NoxStudioStore/1.0)',
-          Accept: 'text/html',
-        },
-        signal: AbortSignal.timeout(8000),
-      });
-
-      if (resp.status >= 300 && resp.status < 400) {
-        const location = resp.headers.get('location');
-        await resp.body?.cancel().catch(() => {});
-        if (!location) return trimmed;
-        currentUrl = new URL(location, safeUrl).toString();
-        continue;
-      }
-
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        return trimmed;
-      }
-
-      const rawText = await resp.text();
-      html = rawText.slice(0, 512 * 1024);
-      break;
-    }
-
-    if (!html) return trimmed;
-    const ogMatch =
-      html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
-      html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i) ||
-      html.match(/<link[^>]+rel=["']image_src["'][^>]+href=["']([^"']+)["']/i);
-    const candidate = ogMatch?.[1]?.trim();
-    if (candidate && isValidHttpUrl(candidate)) {
-      const safeCandidate = await assertSafePublicHttpUrl(candidate);
-      return normalizeImageHttpProtocol(safeCandidate.toString());
-    }
-  } catch {
-    // Keep original URL if ImgBB viewer page resolution fails or resolves to unsafe host
-  }
-  return trimmed;
+async function resolveImageUrl(raw: string): Promise<string> {
+  // Uploaded images are stored on Telegram and referenced by same-origin
+  // /api/photo/<file_id> URLs, so resolving is a passthrough.
+  return raw.trim();
 }
 
 // ---------- Same-Page Download Resolver & SSRF-Safe Streamer ----------
@@ -1592,9 +1518,9 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        const resolvedIconUrl = await resolveImgbbDirectUrl(validation.data.iconUrl);
+        const resolvedIconUrl = await resolveImageUrl(validation.data.iconUrl);
         const resolvedScreenshots = await Promise.all(
-          validation.data.screenshots.map((s) => resolveImgbbDirectUrl(s))
+          validation.data.screenshots.map((s) => resolveImageUrl(s))
         );
         const normalizedAppData = {
           ...validation.data,
@@ -1655,9 +1581,9 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        const resolvedIconUrl = await resolveImgbbDirectUrl(validation.data.iconUrl);
+        const resolvedIconUrl = await resolveImageUrl(validation.data.iconUrl);
         const resolvedScreenshots = await Promise.all(
-          validation.data.screenshots.map((s) => resolveImgbbDirectUrl(s))
+          validation.data.screenshots.map((s) => resolveImageUrl(s))
         );
         const normalizedAppData = {
           ...validation.data,
@@ -2076,7 +2002,7 @@ async function startServer(): Promise<void> {
 
         const resolvedImageUrl =
           validation.data.imageUrl && !validation.data.imageUrl.startsWith('data:')
-            ? await resolveImgbbDirectUrl(validation.data.imageUrl)
+            ? await resolveImageUrl(validation.data.imageUrl)
             : validation.data.imageUrl;
 
         const docData = {
@@ -2127,7 +2053,7 @@ async function startServer(): Promise<void> {
 
         const resolvedImageUrl =
           validation.data.imageUrl && !validation.data.imageUrl.startsWith('data:')
-            ? await resolveImgbbDirectUrl(validation.data.imageUrl)
+            ? await resolveImageUrl(validation.data.imageUrl)
             : validation.data.imageUrl;
 
         const docData = {
@@ -2213,7 +2139,7 @@ async function startServer(): Promise<void> {
     }
   );
 
-  // ---- ImgBB / Local Preview Upload ----
+  // ---- Telegram Image Upload / Photo Proxy ----
   app.get('/uploads/:filename', (req: Request, res: Response) => {
     const filename = path.basename(String(req.params.filename || ''));
     const match = filename.match(/^[a-f0-9-]+\.(png|jpg|webp|gif)$/i);
@@ -2245,12 +2171,11 @@ async function startServer(): Promise<void> {
     async (req: Request, res: Response) => {
       try {
         const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
-        if (!isValidHttpUrl(rawUrl)) {
-          res.status(400).json({ error: 'Valid image URL is required.' });
+        if (!rawUrl) {
+          res.status(400).json({ error: 'Image URL is required.' });
           return;
         }
-        const safeInput = await assertSafePublicHttpUrl(rawUrl);
-        const resolvedUrl = await resolveImgbbDirectUrl(safeInput.toString());
+        const resolvedUrl = await resolveImageUrl(rawUrl);
         res.json({ url: resolvedUrl });
       } catch (err) {
         const msg = (err as Error)?.message || '';
@@ -2284,8 +2209,8 @@ async function startServer(): Promise<void> {
         }
 
         const imageBuffer = Buffer.from(base64Clean, 'base64');
-        if (imageBuffer.length > 8 * 1024 * 1024) {
-          res.status(413).json({ error: 'Image size exceeds the 8 MB limit.' });
+        if (imageBuffer.length > 3.5 * 1024 * 1024) {
+          res.status(413).json({ error: 'Image size exceeds the 3.5 MB limit.' });
           return;
         }
 
@@ -2295,49 +2220,141 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        const imgbbApiKey = (process.env.IMGBB_API_KEY || '').trim().replace(/^["']|["']$/g, '');
-        if (!imgbbApiKey) {
-          res.status(400).json({
+        const telegramBotToken = (process.env.TELEGRAM_BOT_TOKEN || '')
+          .trim()
+          .replace(/^["']|["']$/g, '');
+        const telegramChannelId = (process.env.TELEGRAM_CHANNEL_ID || '')
+          .trim()
+          .replace(/^["']|["']$/g, '');
+        if (!telegramBotToken || !telegramChannelId) {
+          res.status(500).json({
             error:
-              'IMGBB_API_KEY is not configured in Secrets. Add IMGBB_API_KEY in AI Studio Secrets to upload files directly to ImgBB, or paste an ImgBB/image URL.',
+              'Telegram upload is not configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID in the server environment.',
           });
           return;
         }
 
-        const formBody = new URLSearchParams();
-        formBody.append('key', imgbbApiKey);
-        formBody.append('image', base64Clean);
-        if (name) {
-          formBody.append('name', name);
-        }
+        const safeName = name || 'nox_asset';
+        const formBody = new FormData();
+        formBody.append('chat_id', telegramChannelId);
+        formBody.append(
+          'photo',
+          new Blob([new Uint8Array(imageBuffer)], { type: detected.mime }),
+          `${safeName}.${detected.ext}`
+        );
+        formBody.append('caption', `Nox Studio Store upload: ${safeName}`);
 
-        const upstream = await fetch('https://api.imgbb.com/1/upload', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: formBody.toString(),
-          signal: AbortSignal.timeout(20000),
-        });
+        const upstream = await fetch(
+          `https://api.telegram.org/bot${telegramBotToken}/sendPhoto`,
+          {
+            method: 'POST',
+            body: formBody,
+            signal: AbortSignal.timeout(25000),
+          }
+        );
 
-        const payload = (await upstream.json().catch(() => ({}))) as {
-          success?: boolean;
-          data?: { display_url?: string; url?: string; image?: { url?: string } };
-          error?: { message?: string };
-        };
+        const payload = (await upstream.json().catch(() => null)) as {
+          ok?: boolean;
+          result?: {
+            photo?: Array<{ file_id?: string; file_size?: number }>;
+          };
+        } | null;
 
-        const rawUploadedUrl =
-          payload.data?.image?.url || payload.data?.url || payload.data?.display_url;
+        const photos = Array.isArray(payload?.result?.photo) ? payload.result.photo : [];
+        const largest = photos.reduce<{ file_id?: string; file_size?: number } | null>(
+          (best, photo) => {
+            if (!photo?.file_id) return best;
+            if (!best) return photo;
+            return (photo.file_size || 0) >= (best.file_size || 0) ? photo : best;
+          },
+          null
+        );
 
-        if (!upstream.ok || !payload.success || !rawUploadedUrl) {
-          res.status(502).json({
-            error: payload.error?.message || 'ImgBB upload failed.',
-          });
+        if (
+          !upstream.ok ||
+          !payload?.ok ||
+          !largest?.file_id ||
+          !/^[A-Za-z0-9_-]+$/.test(largest.file_id)
+        ) {
+          res.status(502).json({ error: 'Telegram upload failed. Please try again.' });
           return;
         }
 
-        const url = normalizeImageHttpProtocol(rawUploadedUrl);
-        res.json({ url, storage: 'imgbb' });
+        res.json({ url: `/api/photo/${largest.file_id}`, storage: 'telegram' });
       } catch {
         res.status(500).json({ error: 'Image upload request failed.' });
+      }
+    }
+  );
+
+  // Public proxy for Telegram-stored images: GET /api/photo/:fileId
+  app.get(
+    '/api/photo/:fileId',
+    rateLimit('photo', 300, 60 * 1000),
+    async (req: Request, res: Response) => {
+      try {
+        const fileId = String(req.params.fileId || '').trim();
+        if (!fileId || fileId.length > 256 || !/^[A-Za-z0-9_-]+$/.test(fileId)) {
+          res.status(400).json({ error: 'Invalid photo id.' });
+          return;
+        }
+        const telegramBotToken = (process.env.TELEGRAM_BOT_TOKEN || '')
+          .trim()
+          .replace(/^["']|["']$/g, '');
+        if (!telegramBotToken) {
+          res.status(500).json({ error: 'Telegram photo proxy is not configured.' });
+          return;
+        }
+        const metaResp = await fetch(
+          `https://api.telegram.org/bot${telegramBotToken}/getFile?file_id=${encodeURIComponent(fileId)}`,
+          { signal: AbortSignal.timeout(15000) }
+        );
+        const meta = (await metaResp.json().catch(() => null)) as {
+          ok?: boolean;
+          result?: { file_path?: string };
+        } | null;
+        const filePath = meta?.result?.file_path;
+        if (!metaResp.ok || !meta?.ok || !filePath || filePath.includes('..')) {
+          res.status(404).json({ error: 'Photo not found.' });
+          return;
+        }
+        const upstream = await fetch(
+          `https://api.telegram.org/file/bot${telegramBotToken}/${filePath.replace(/^\/+/, '')}`,
+          { signal: AbortSignal.timeout(25000) }
+        );
+        if (!upstream.ok || !upstream.body) {
+          await upstream.body?.cancel().catch(() => {});
+          res.status(502).json({ error: 'Photo is unavailable right now.' });
+          return;
+        }
+        const ext = (filePath.split('.').pop() || '').toLowerCase();
+        const mimeMap: Record<string, string> = {
+          png: 'image/png',
+          jpg: 'image/jpeg',
+          jpeg: 'image/jpeg',
+          webp: 'image/webp',
+          gif: 'image/gif',
+        };
+        const upstreamType = (upstream.headers.get('content-type') || '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const buffer = Buffer.from(await upstream.arrayBuffer());
+        res.setHeader(
+          'Content-Type',
+          mimeMap[ext] ||
+            (upstreamType.startsWith('image/') ? upstreamType : 'image/jpeg')
+        );
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        res.setHeader('Content-Length', String(buffer.length));
+        res.status(200).send(buffer);
+      } catch {
+        if (!res.headersSent) {
+          res.status(502).json({ error: 'Photo is unavailable right now.' });
+        } else {
+          res.end();
+        }
       }
     }
   );

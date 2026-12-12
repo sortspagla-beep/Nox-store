@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Upload, X, RefreshCw, CheckCircle2, AlertCircle, Image as ImageIcon } from 'lucide-react';
-import { resolveImageUrl, uploadImageToBackend } from '../lib/api';
-import { getSafeDisplayImageUrl, getSafeHttpUrl } from '../lib/urlSafety';
+import { uploadImageToBackend } from '../lib/api';
+import { getSafeDisplayImageUrl } from '../lib/urlSafety';
 
 async function prepareImageFile(file: File): Promise<File> {
   const supported = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
@@ -60,20 +60,6 @@ async function prepareImageFile(file: File): Promise<File> {
   });
 }
 
-function isImgbbViewerLink(raw: string): boolean {
-  try {
-    const host = new URL(raw.trim()).hostname.toLowerCase();
-    return (
-      host === 'ibb.co' ||
-      host === 'www.ibb.co' ||
-      host === 'ibb.co.com' ||
-      host === 'www.ibb.co.com'
-    );
-  } catch {
-    return false;
-  }
-}
-
 interface SingleImageUploaderProps {
   label: string;
   value: string;
@@ -125,19 +111,6 @@ export function SingleImageUploader({
       setErrorMsg((err as Error).message || 'Upload failed.');
     } finally {
       setUploading(false);
-    }
-  }
-
-  async function handleUrlNormalize(raw: string) {
-    const trimmed = raw.trim();
-    if (!trimmed) return;
-    if (trimmed.startsWith('http://i.ibb.co/') || isImgbbViewerLink(trimmed)) {
-      const resolved = await resolveImageUrl(trimmed);
-      if (resolved && resolved !== trimmed) {
-        onChange(resolved);
-        setPreviewError(false);
-        setErrorMsg(null);
-      }
     }
   }
 
@@ -214,28 +187,6 @@ export function SingleImageUploader({
                     : 'Choose Image File'}
               </span>
             </button>
-            <input
-              type="text"
-              value={value}
-              onChange={(e) => {
-                onChange(e.target.value);
-                setUploadState('idle');
-                setErrorMsg(null);
-              }}
-              onBlur={(e) => {
-                void handleUrlNormalize(e.target.value);
-              }}
-              onPaste={(e) => {
-                const pasted = e.clipboardData.getData('text');
-                if (pasted) {
-                  setTimeout(() => {
-                    void handleUrlNormalize(pasted);
-                  }, 20);
-                }
-              }}
-              placeholder="Or paste ImgBB / image URL (https://...)"
-              className="flex-1 min-w-[180px] bg-[#0E111B] border border-[#252D40] rounded-lg px-3 py-2 text-sm text-[#F5F6FC] placeholder-[#A3ADC0]/50 focus:outline-none focus:border-[#8B7CFF]"
-            />
             {value && (
               <button
                 type="button"
@@ -253,7 +204,7 @@ export function SingleImageUploader({
           </div>
 
           <p className="text-xs text-[#A3ADC0]/70">
-            Drag and drop an image file here, choose a file from your device, or paste a URL.
+            Drag and drop an image file here, or choose a file from your device. Uploads go to Telegram.
           </p>
 
           {uploading && (
@@ -268,14 +219,14 @@ export function SingleImageUploader({
           {uploadState === 'success' && (
             <p className="text-xs text-[#40D9A0] flex items-center gap-1.5">
               <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>Uploaded to ImgBB and attached.</span>
+              <span>Uploaded to Telegram and attached.</span>
             </p>
           )}
 
           {previewError && value && (
             <p className="text-xs text-[#FFB020] flex items-center gap-1.5">
               <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-              <span>Preview unavailable. Make sure this is a direct image URL (e.g. https://i.ibb.co/...).</span>
+              <span>Preview unavailable. Try replacing it with a new image file upload.</span>
             </p>
           )}
 
@@ -304,7 +255,6 @@ export function MultiScreenshotUploader({
   const inputRef = useRef<HTMLInputElement>(null);
   const replaceInputRef = useRef<HTMLInputElement>(null);
   const [replaceIndex, setReplaceIndex] = useState<number | null>(null);
-  const [manualUrl, setManualUrl] = useState('');
   const [uploading, setUploading] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -331,7 +281,7 @@ export function MultiScreenshotUploader({
         onChange([...safeScreenshots, ...added].slice(0, 12));
         setStatusMsg({
           type: 'success',
-          text: `Uploaded ${added.length} screenshot${added.length > 1 ? 's' : ''} to ImgBB.`,
+          text: `Uploaded ${added.length} screenshot${added.length > 1 ? 's' : ''} to Telegram.`,
         });
       } else {
         setStatusMsg({
@@ -377,31 +327,13 @@ export function MultiScreenshotUploader({
       const next = [...safeScreenshots];
       next[replaceIndex] = url;
       onChange(next);
-      setStatusMsg({ type: 'success', text: 'Screenshot replaced on ImgBB.' });
+      setStatusMsg({ type: 'success', text: 'Screenshot replaced on Telegram.' });
     } catch (err) {
       setStatusMsg({ type: 'error', text: (err as Error).message || 'Replace failed.' });
     } finally {
       setUploading(false);
       setReplaceIndex(null);
     }
-  }
-
-  async function handleAddManualUrl() {
-    const safeInputUrl = getSafeHttpUrl(manualUrl);
-    if (!manualUrl.trim()) return;
-    if (!safeInputUrl) {
-      setStatusMsg({ type: 'error', text: 'Screenshot URL must start with https:// or http://' });
-      return;
-    }
-    const resolved = await resolveImageUrl(safeInputUrl);
-    const safeResolved = getSafeDisplayImageUrl(resolved);
-    if (!safeResolved) {
-      setStatusMsg({ type: 'error', text: 'Enter a valid image URL.' });
-      return;
-    }
-    onChange([...safeScreenshots, safeResolved].slice(0, 12));
-    setManualUrl('');
-    setStatusMsg(null);
   }
 
   return (
@@ -466,26 +398,8 @@ export function MultiScreenshotUploader({
           Drop screenshot files here or click to browse from your device
         </p>
         <p className="text-xs text-[#A3ADC0]/70 mt-1">
-          Supports multiple PNG, JPEG, WEBP, or GIF files up to 8 MB each
+          Supports multiple PNG, JPEG, WEBP, or GIF files. Uploads go to Telegram.
         </p>
-      </div>
-
-      <div className="flex gap-2">
-        <input
-          type="url"
-          value={manualUrl}
-          onChange={(e) => setManualUrl(e.target.value)}
-          placeholder="Or paste screenshot URL (https://...)"
-          className="flex-1 bg-[#0E111B] border border-[#252D40] rounded-lg px-3 py-2 text-sm text-[#F5F6FC] placeholder-[#A3ADC0]/50 focus:outline-none focus:border-[#8B7CFF]"
-        />
-        <button
-          type="button"
-          onClick={handleAddManualUrl}
-          disabled={!manualUrl.trim() || safeScreenshots.length >= 12}
-          className="px-3.5 py-2 bg-[#1B2232] hover:bg-[#252D40] border border-[#252D40] text-xs font-medium text-[#F5F6FC] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-        >
-          Add URL
-        </button>
       </div>
 
       {uploading && (

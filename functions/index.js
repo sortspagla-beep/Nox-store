@@ -13,7 +13,7 @@ const {
   createRateLimiter,
 } = require('./middleware');
 const { createAdminRouter } = require('./adminApps');
-const { createImageUploadRouter } = require('./imageUpload');
+const { createImageUploadRouter, createPhotoProxyRouter } = require('./imageUpload');
 const { createDownloadRouter } = require('./download');
 
 if (getApps().length === 0) {
@@ -21,7 +21,8 @@ if (getApps().length === 0) {
   initializeApp();
 }
 
-const IMGBB_API_KEY = defineSecret('IMGBB_API_KEY');
+const TELEGRAM_BOT_TOKEN = defineSecret('TELEGRAM_BOT_TOKEN');
+const TELEGRAM_CHANNEL_ID = defineSecret('TELEGRAM_CHANNEL_ID');
 
 const app = express();
 app.disable('x-powered-by');
@@ -56,6 +57,14 @@ app.use((req, res, next) => {
 const apiRouter = express.Router();
 apiRouter.use(verifyOriginAndHeaders);
 apiRouter.use('/download', createRateLimiter('download', 60, 60 * 1000), createDownloadRouter());
+// Public Telegram photo proxy (must stay before admin session auth)
+apiRouter.use(
+  '/photo',
+  createRateLimiter('photo', 300, 60 * 1000),
+  createPhotoProxyRouter({
+    getTelegramBotToken: () => TELEGRAM_BOT_TOKEN.value(),
+  })
+);
 apiRouter.get('/admin/session', handleSessionIssue);
 apiRouter.post('/admin/session', createRateLimiter('session', 20, 15 * 60 * 1000), handleSessionCreate);
 apiRouter.post('/admin/logout', handleLogout);
@@ -64,7 +73,8 @@ apiRouter.use('/admin', createAdminRouter());
 apiRouter.use(
   '/admin',
   createImageUploadRouter({
-    getImgbbApiKey: () => IMGBB_API_KEY.value(),
+    getTelegramBotToken: () => TELEGRAM_BOT_TOKEN.value(),
+    getTelegramChannelId: () => TELEGRAM_CHANNEL_ID.value(),
   })
 );
 
@@ -97,7 +107,7 @@ exports.api = onRequest(
     memory: '256MiB',
     timeoutSeconds: 30,
     maxInstances: 10,
-    secrets: [IMGBB_API_KEY],
+    secrets: [TELEGRAM_BOT_TOKEN, TELEGRAM_CHANNEL_ID],
   },
   app
 );

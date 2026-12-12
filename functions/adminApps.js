@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const express = require('express');
 const { getFirestore, FieldValue } = require('firebase-admin/firestore');
-const { resolveImgbbDirectUrl } = require('./imageUpload');
+const { resolveImageUrl } = require('./imageUpload');
 
 /**
  * @param {string} input
@@ -154,7 +154,7 @@ function validateAppPayload(body) {
   if (!slug || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
     return { valid: false, error: 'Valid slug is required.' };
   }
-  if (!isValidHttpUrl(iconUrl)) {
+  if (!isValidImageUrl(iconUrl)) {
     return { valid: false, error: 'Valid Application Icon URL is required.' };
   }
   if (shortDescription.length < 5 || shortDescription.length > 220) {
@@ -166,8 +166,8 @@ function validateAppPayload(body) {
   if (!category) {
     return { valid: false, error: 'Category is required.' };
   }
-  if (screenshots.length > 12 || screenshots.some((s) => !isValidHttpUrl(s))) {
-    return { valid: false, error: 'All screenshots must be valid http(s) URLs (max 12).' };
+  if (screenshots.length > 12 || screenshots.some((s) => !isValidImageUrl(s))) {
+    return { valid: false, error: 'All screenshots must be uploaded images or valid http(s) URLs (max 12).' };
   }
   if (!isValidHttpUrl(externalUrl)) {
     return { valid: false, error: 'Valid External Download / Access URL is required.' };
@@ -204,6 +204,13 @@ function validateAppPayload(body) {
   };
 }
 
+function isValidImageUrl(raw) {
+  if (!raw || typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (/^\/api\/photo\/[A-Za-z0-9_-]+$/.test(trimmed)) return true;
+  return isValidHttpUrl(trimmed);
+}
+
 function isValidAdImageSource(raw) {
   if (!raw || typeof raw !== 'string') return false;
   const trimmed = raw.trim();
@@ -211,7 +218,7 @@ function isValidAdImageSource(raw) {
   if (/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
     return true;
   }
-  return isValidHttpUrl(trimmed);
+  return isValidImageUrl(trimmed);
 }
 
 function validateAdPayload(body) {
@@ -323,9 +330,9 @@ function createAdminRouter() {
         return;
       }
 
-      const resolvedIconUrl = await resolveImgbbDirectUrl(check.data.iconUrl);
+      const resolvedIconUrl = await resolveImageUrl(check.data.iconUrl);
       const resolvedScreenshots = await Promise.all(
-        check.data.screenshots.map((s) => resolveImgbbDirectUrl(s))
+        check.data.screenshots.map((s) => resolveImageUrl(s))
       );
       const normalizedData = {
         ...check.data,
@@ -376,9 +383,9 @@ function createAdminRouter() {
         return;
       }
 
-      const resolvedIconUrl = await resolveImgbbDirectUrl(check.data.iconUrl);
+      const resolvedIconUrl = await resolveImageUrl(check.data.iconUrl);
       const resolvedScreenshots = await Promise.all(
-        check.data.screenshots.map((s) => resolveImgbbDirectUrl(s))
+        check.data.screenshots.map((s) => resolveImageUrl(s))
       );
       const normalizedData = {
         ...check.data,
@@ -818,7 +825,7 @@ function createAdminRouter() {
 
       const resolvedImageUrl =
         check.data.imageUrl && !check.data.imageUrl.startsWith('data:')
-          ? await resolveImgbbDirectUrl(check.data.imageUrl)
+          ? await resolveImageUrl(check.data.imageUrl)
           : check.data.imageUrl;
 
       const docData = { ...check.data, imageUrl: resolvedImageUrl };
@@ -857,7 +864,7 @@ function createAdminRouter() {
 
       const resolvedImageUrl =
         check.data.imageUrl && !check.data.imageUrl.startsWith('data:')
-          ? await resolveImgbbDirectUrl(check.data.imageUrl)
+          ? await resolveImageUrl(check.data.imageUrl)
           : check.data.imageUrl;
 
       const docData = { ...check.data, imageUrl: resolvedImageUrl };
