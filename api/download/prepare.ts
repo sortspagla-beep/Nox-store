@@ -3,7 +3,6 @@ import {
   extractFilenameFromHeadersAndUrl,
   resolveDirectDownloadTarget,
   sanitizeDownloadFilename,
-  VERCEL_SAFE_PROXY_MAX_BYTES,
 } from '../_downloadUtils.ts';
 
 function sendJson(res: ServerResponse, statusCode: number, body: Record<string, unknown>): void {
@@ -62,15 +61,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
       await result.response.body?.cancel().catch(() => {});
 
-      if (process.env.VERCEL && contentLength > VERCEL_SAFE_PROXY_MAX_BYTES) {
-        sendJson(res, 200, {
-          downloadable: true,
-          mode: 'direct',
-          filename,
-          directUrl: result.finalUrl,
-        });
-        return;
-      }
+      // Always proxy through this site (streamed), even for large APKs, so the
+      // download starts from our domain and the source host page never opens.
+      void contentLength;
 
       sendJson(res, 200, {
         downloadable: true,

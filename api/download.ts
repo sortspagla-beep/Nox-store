@@ -8,6 +8,8 @@ import {
   sanitizeDownloadContentType,
 } from './_downloadUtils.ts';
 
+export const maxDuration = 300;
+
 function sendJson(res: ServerResponse, statusCode: number, body: Record<string, unknown>): void {
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');

@@ -176,14 +176,15 @@ export function StoreAppDetailPage({
       return;
     }
 
-    if (classified.kind === 'store' || classified.kind === 'direct') {
+    if (classified.kind === 'store') {
       setDownloadError(null);
       triggerAnchorDownload(classified.url, { newTab: true });
-      setDownloadFeedback(
-        classified.kind === 'store' ? 'Opening store listing...' : 'Starting download...'
-      );
+      setDownloadFeedback('Opening store listing...');
       return;
     }
+    // Direct file links (GitHub release/raw, Drive, Dropbox, .apk etc.) also go
+    // through our own /api/download proxy so the download starts from this site
+    // and github.com (or any host page) never opens.
 
     setDownloadingKey(key);
     setDownloadFeedback(null);
